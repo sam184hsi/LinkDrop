@@ -50,7 +50,7 @@ node server/linkdrop_hub.js \
   --name my-hub \
   --token-file /etc/linkdrop-hub/token
 ```
-启动后会打印一条 `linkdrop://hub?...` 链接，在各台设备的 **设置 → 中转 Hub**（或「设备 → 添加」）粘贴即可自动发现同 Hub 下的全部设备并在直连不可达时自动中转。
+启动后会打印一条 `linkdrop://hub?...` 链接，在各台设备的 **设置 → 中转 Hub**（或「设备 → 添加」）粘贴即可自动发现同 Hub 下的全部设备并在直连不可达时自动中转；同时 Hub 内置移动端网页版（PWA，`http://<Hub IP>:53320/`）和免 JSON 转义的快捷接口（`/api/v1/quick/file`、`/api/v1/quick/text`），iPhone 可直接在 Safari「添加到主屏幕」并通过「快捷指令」接入系统分享菜单，免签名永久使用。
 
 ### 2. 构建 Android APK
 ```bash

@@ -50,7 +50,7 @@ node server/linkdrop_hub.js \
   --name my-hub \
   --token-file /etc/linkdrop-hub/token
 ```
-Paste the printed `linkdrop://hub?...` URI into **Settings → Relay Hub** (or **Devices → Add**) on each device for instant peer discovery and automatic fallback relay.
+Paste the printed `linkdrop://hub?...` URI into **Settings → Relay Hub** (or **Devices → Add**) on each device for instant peer discovery and automatic fallback relay. The Hub also serves a built-in mobile Web PWA (`http://<hub-ip>:53320/`) and Shortcuts-friendly endpoints (`/api/v1/quick/file`, `/api/v1/quick/text`), so iPhone/iPad can use LinkDrop via Safari "Add to Home Screen" and iOS Shortcuts Share Sheet with zero sideloading or 7-day re-signing.
 
 ### 2. Build Android APK
 ```bash
