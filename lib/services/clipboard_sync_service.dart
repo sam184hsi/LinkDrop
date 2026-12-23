@@ -22,6 +22,7 @@ class ClipboardSyncService {
   String? _lastSeenHash;
   final Set<String> _recentAppliedHashes = {};
   bool _running = false;
+  bool _backgroundPaused = false;
   bool _writing = false;
   int _epoch = 0;
 
@@ -31,13 +32,28 @@ class ClipboardSyncService {
     if (_running) return;
     _running = true;
     _seedInitial();
-    _timer = Timer.periodic(pollInterval, (_) => _pollOnce());
+    if (!_backgroundPaused) {
+      _timer = Timer.periodic(pollInterval, (_) => _pollOnce());
+    }
   }
 
   void stop() {
     _running = false;
     _timer?.cancel();
     _timer = null;
+  }
+
+  /// Pauses/resumes periodic polling when Android/iOS moves between background and
+  /// foreground (keeping `_lastSeenHash` intact so returning to foreground pushes
+  /// newly copied clipboard content immediately without spamming OS background denials).
+  void setBackgroundPaused(bool paused) {
+    _backgroundPaused = paused;
+    if (paused) {
+      _timer?.cancel();
+      _timer = null;
+    } else if (_running && _timer == null) {
+      _timer = Timer.periodic(pollInterval, (_) => _pollOnce());
+    }
   }
 
   /// Triggers an immediate poll (useful when Android app returns to foreground).

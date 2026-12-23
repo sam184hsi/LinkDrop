@@ -36,6 +36,99 @@ class ClipboardPushActivity : Activity() {
 
         private val networkExecutor = Executors.newSingleThreadExecutor()
         private val mainHandler = Handler(Looper.getMainLooper())
+
+        fun pushTextToTargets(appCtx: Context, clipText: String) {
+            if (clipText.isEmpty()) {
+                showToast(appCtx, "未选中可推送的文字")
+                return
+            }
+            val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            val selfId = prefs.getString(KEY_DEVICE_ID, "") ?: ""
+            val selfName = prefs.getString(KEY_DEVICE_NAME, "Android") ?: "Android"
+            val targetsRaw = prefs.getString(KEY_TARGETS_JSON, "[]") ?: "[]"
+
+            networkExecutor.execute {
+                try {
+                    val arr = JSONArray(targetsRaw)
+                    if (arr.length() == 0) {
+                        showToast(appCtx, "未开启任何电脑的剪贴板「发出」开关")
+                        return@execute
+                    }
+                    val nowMs = System.currentTimeMillis()
+                    val shaHex = sha256Hex(clipText)
+                    val bodyJson = JSONObject().apply {
+                        put("id", "clip-$nowMs-quick")
+                        put("originDeviceId", selfId)
+                        put("originDeviceName", selfName)
+                        put("contentType", "text/plain")
+                        put("text", clipText)
+                        put("sha256", shaHex)
+                        put("timestampMs", nowMs)
+                    }.toString()
+
+                    val okNames = mutableListOf<String>()
+                    var lastErr: String? = null
+                    for (i in 0 until arr.length()) {
+                        val item = arr.getJSONObject(i)
+                        val name = item.optString("name", "电脑")
+                        val host = item.optString("host", "")
+                        val port = item.optInt("port", 53320)
+                        val token = item.optString("token", "")
+                        if (host.isEmpty()) continue
+                        val err = postClipboard(host, port, token, bodyJson)
+                        if (err == null) okNames.add(name) else lastErr = "$name: $err"
+                    }
+
+                    if (okNames.isNotEmpty()) {
+                        MainActivity.notifyQuickClipboardPushed(clipText, shaHex, nowMs)
+                        val preview = if (clipText.length > 18) "${clipText.substring(0, 18)}..." else clipText
+                        showToast(appCtx, "已推给 ${okNames.joinToString("、")}: $preview")
+                    } else {
+                        showToast(appCtx, "推送失败：${lastErr ?: "连接超时"}")
+                    }
+                } catch (e: Exception) {
+                    showToast(appCtx, "推送失败：${e.message}")
+                }
+            }
+        }
+
+        private fun postClipboard(host: String, port: Int, token: String, bodyJson: String): String? {
+            var conn: HttpURLConnection? = null
+            return try {
+                val url = URL("http://$host:$port/api/v1/clipboard")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    if (token.isNotEmpty()) {
+                        setRequestProperty("X-LinkDrop-Token", token)
+                    }
+                }
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                    writer.write(bodyJson)
+                    writer.flush()
+                }
+                val code = conn.responseCode
+                if (code in 200..299) null else "HTTP $code"
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            } finally {
+                conn?.disconnect()
+            }
+        }
+
+        private fun sha256Hex(input: String): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
+
+        private fun showToast(context: Context, message: String) {
+            mainHandler.post {
+                Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     private var handled = false
@@ -131,6 +224,11 @@ class ClipboardPushActivity : Activity() {
             return
         }
 
+        if (stagedFile == null) {
+            pushTextToTargets(appCtx, clipText)
+            return
+        }
+
         val prefs = appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val selfId = prefs.getString(KEY_DEVICE_ID, "") ?: ""
         val selfName = prefs.getString(KEY_DEVICE_NAME, "Android") ?: "Android"
@@ -141,47 +239,11 @@ class ClipboardPushActivity : Activity() {
                 val arr = JSONArray(targetsRaw)
                 if (arr.length() == 0) {
                     showToast(appCtx, "未开启任何电脑的剪贴板「发出」开关")
-                    return@execute
-                }
-
-                if (stagedFile != null) {
-                    val clipKind = if (clipMime.startsWith("image/")) "clipboard_image" else "clipboard_file"
-                    val okNames = mutableListOf<String>()
-                    var lastErr: String? = null
-                    for (i in 0 until arr.length()) {
-                        val item = arr.getJSONObject(i)
-                        val name = item.optString("name", "电脑")
-                        val host = item.optString("host", "")
-                        val port = item.optInt("port", 53320)
-                        val token = item.optString("token", "")
-                        if (host.isEmpty()) continue
-                        val err = postFile(
-                            host, port, token, selfId, selfName,
-                            stagedFile, stagedName, clipMime, clipKind
-                        )
-                        if (err == null) okNames.add(name) else lastErr = "$name: $err"
-                    }
                     try { stagedFile.delete() } catch (_: Exception) {}
-                    if (okNames.isNotEmpty()) {
-                        showToast(appCtx, "已推送图片/文件到 ${okNames.joinToString("、")}")
-                    } else {
-                        showToast(appCtx, "推送失败：${lastErr ?: "连接超时"}")
-                    }
                     return@execute
                 }
 
-                val nowMs = System.currentTimeMillis()
-                val shaHex = sha256Hex(clipText)
-                val bodyJson = JSONObject().apply {
-                    put("id", "clip-$nowMs-quick")
-                    put("originDeviceId", selfId)
-                    put("originDeviceName", selfName)
-                    put("contentType", "text/plain")
-                    put("text", clipText)
-                    put("sha256", shaHex)
-                    put("timestampMs", nowMs)
-                }.toString()
-
+                val clipKind = if (clipMime.startsWith("image/")) "clipboard_image" else "clipboard_file"
                 val okNames = mutableListOf<String>()
                 var lastErr: String? = null
                 for (i in 0 until arr.length()) {
@@ -191,14 +253,15 @@ class ClipboardPushActivity : Activity() {
                     val port = item.optInt("port", 53320)
                     val token = item.optString("token", "")
                     if (host.isEmpty()) continue
-                    val err = postClipboard(host, port, token, bodyJson)
+                    val err = postFile(
+                        host, port, token, selfId, selfName,
+                        stagedFile, stagedName, clipMime, clipKind
+                    )
                     if (err == null) okNames.add(name) else lastErr = "$name: $err"
                 }
-
+                try { stagedFile.delete() } catch (_: Exception) {}
                 if (okNames.isNotEmpty()) {
-                    MainActivity.notifyQuickClipboardPushed(clipText, shaHex, nowMs)
-                    val preview = if (clipText.length > 18) "${clipText.substring(0, 18)}..." else clipText
-                    showToast(appCtx, "已推送到 ${okNames.joinToString("、")}: $preview")
+                    showToast(appCtx, "已推送图片/文件到 ${okNames.joinToString("、")}")
                 } else {
                     showToast(appCtx, "推送失败：${lastErr ?: "连接超时"}")
                 }
@@ -260,44 +323,6 @@ class ClipboardPushActivity : Activity() {
             e.message ?: e.javaClass.simpleName
         } finally {
             conn?.disconnect()
-        }
-    }
-
-    private fun postClipboard(host: String, port: Int, token: String, bodyJson: String): String? {
-        var conn: HttpURLConnection? = null
-        return try {
-            val url = URL("http://$host:$port/api/v1/clipboard")
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                connectTimeout = 4000
-                readTimeout = 4000
-                doOutput = true
-                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                if (token.isNotEmpty()) {
-                    setRequestProperty("X-LinkDrop-Token", token)
-                }
-            }
-            OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
-                writer.write(bodyJson)
-                writer.flush()
-            }
-            val code = conn.responseCode
-            if (code in 200..299) null else "HTTP $code"
-        } catch (e: Exception) {
-            e.message ?: e.javaClass.simpleName
-        } finally {
-            conn?.disconnect()
-        }
-    }
-
-    private fun sha256Hex(input: String): String {
-        val digest = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return digest.joinToString("") { "%02x".format(it) }
-    }
-
-    private fun showToast(context: Context, message: String) {
-        mainHandler.post {
-            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         }
     }
 }

@@ -401,7 +401,11 @@ class _ClipboardPageState extends State<ClipboardPage> {
                 const Divider(),
                 SwitchListTile(
                   title: const Text('前台 / 本机复制自动推送'),
-                  subtitle: const Text('支持文字、截图/图片与文件，电脑实时同步'),
+                  subtitle: Text(
+                    Platform.isAndroid
+                        ? '切回 LinkDrop 前台自动推；在任意应用选中文字点「推给电脑」或点通知栏/快捷磁贴也可秒推'
+                        : '支持文字、截图/图片与文件，电脑实时同步',
+                  ),
                   value: settings.autoMonitorClipboard,
                   onChanged: (v) => widget.controller.updateSettings(
                     settings.copyWith(autoMonitorClipboard: v),

@@ -434,14 +434,33 @@ class AppController extends ChangeNotifier {
     await addOrUpdateDevice(peer, notifyRemote: false);
   }
 
+  void onAppPaused() {
+    if (!_initialized) return;
+    if (!_useDesktopRichClipboard) {
+      _clipboardSync?.setBackgroundPaused(true);
+    }
+  }
+
   Future<void> onAppResumed() async {
     if (!_initialized) return;
     await refreshLocalIps();
+    if (!_useDesktopRichClipboard) {
+      _clipboardSync?.setBackgroundPaused(false);
+    }
     if (settings.autoMonitorClipboard) {
       if (_useDesktopRichClipboard) {
         unawaited(_pollDesktopClipboard());
       } else {
         await _clipboardSync?.pollNow();
+        // On Android 10+ / HyperOS, window focus may settle ~100-300ms after onResume;
+        // do a quick follow-up poll so switching back to LinkDrop pushes immediately.
+        unawaited(
+          Future<void>.delayed(const Duration(milliseconds: 350), () async {
+            if (_initialized && settings.autoMonitorClipboard) {
+              await _clipboardSync?.pollNow();
+            }
+          }),
+        );
       }
     }
     unawaited(refreshAllDevices());
@@ -1513,10 +1532,20 @@ class AppController extends ChangeNotifier {
       timestampMs: DateTime.now().millisecondsSinceEpoch,
       isIncoming: false,
     );
-    await _broadcastClipboard(
+    final report = await _broadcastClipboard(
       entry,
       excludeOrigin: _receivedOrigins[sha256Hex],
     );
+    if (report.failCount > 0 && report.lastError != null) {
+      final raw = report.lastError!;
+      _lastSyncError = raw.contains('401') || raw.contains('Invalid token')
+          ? '$raw（配对口令不匹配：请在「设备」页重新配对，或在两端统一口令）'
+          : raw;
+      notifyListeners();
+    } else if (report.okCount > 0 && _lastSyncError != null) {
+      _lastSyncError = null;
+      notifyListeners();
+    }
   }
 
   Future<ClipboardPushReport> _broadcastClipboard(

@@ -31,6 +31,9 @@ class _LinkDropAppState extends State<LinkDropApp> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       _controller.onAppResumed();
+    } else if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden) {
+      _controller.onAppPaused();
     }
   }
 

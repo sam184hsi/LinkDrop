@@ -66,6 +66,21 @@
             android:launchMode="singleInstance" />
 
         <activity
+            android:name=".ProcessTextPushActivity"
+            android:exported="true"
+            android:label="推给电脑"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity="dev.linkdrop.linkdrop.processtext"
+            android:excludeFromRecents="true"
+            android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.PROCESS_TEXT" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+
+        <activity
             android:name=".ImageShareActivity"
             android:exported="false"
             android:theme="@android:style/Theme.Translucent.NoTitleBar"

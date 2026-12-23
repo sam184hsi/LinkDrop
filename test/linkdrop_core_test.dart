@@ -502,6 +502,13 @@ void main() {
       await svc.pollNow();
       await svc.pollNow();
       expect(emitted, ['genuine new local copy']);
+
+      // 4. Pausing in background & resuming preserves _lastSeenHash and pushes new copy.
+      svc.setBackgroundPaused(true);
+      mockClipboardText = 'copied in another app';
+      svc.setBackgroundPaused(false);
+      await svc.pollNow();
+      expect(emitted, ['genuine new local copy', 'copied in another app']);
     });
 
     test('RichClipboardService.computeFileSha256 matches file digest',
