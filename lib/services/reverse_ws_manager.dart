@@ -6,13 +6,39 @@ import '../models/clipboard_item.dart';
 import '../models/device.dart';
 import '../models/transfer_record.dart';
 
-/// Maintains lightweight outbound WebSocket tunnels from mobile devices to paired
-/// desktop peers (`/api/v1/ws`).
+class HubPeerInfo {
+  const HubPeerInfo({
+    required this.id,
+    required this.name,
+    required this.platform,
+    this.online = true,
+  });
+
+  final String id;
+  final String name;
+  final DevicePlatform platform;
+  final bool online;
+
+  factory HubPeerInfo.fromJson(Map<String, dynamic> json) {
+    final id = (json['id'] as String?)?.trim() ?? '';
+    final name = (json['name'] as String?)?.trim() ?? '';
+    return HubPeerInfo(
+      id: id,
+      name: name.isNotEmpty ? name : id,
+      platform: DevicePlatform.fromString(json['platform'] as String?),
+      online: json['online'] as bool? ?? true,
+    );
+  }
+}
+
+/// Maintains lightweight outbound WebSocket tunnels to paired peers and/or a
+/// configured Relay Hub (`/api/v1/ws`).
 ///
-/// This enables instant bidirectional sync (desktop -> phone clipboard, screenshots,
-/// and file offers) even when the phone cannot accept inbound TCP connections—e.g.
-/// when running Clash Meta (`type: tailscale` outbound-only), CGNAT, or strict NAT—
-/// and its periodic keepalive ping also wakes and keeps lazy Tailscale proxies online.
+/// This enables instant bidirectional sync (clipboard, screenshots, photos, and
+/// file offers) even when devices cannot accept inbound TCP connections—e.g.
+/// when running Clash Meta (`type: tailscale` outbound-only), campus Wi-Fi
+/// client isolation, CGNAT, or strict NAT—and its periodic keepalive ping also
+/// wakes and keeps lazy Tailscale proxies online.
 class ReverseWsManager {
   ReverseWsManager({
     required this.selfIdProvider,
@@ -21,6 +47,7 @@ class ReverseWsManager {
     required this.onClipboard,
     required this.onFileOffer,
     required this.onImagePush,
+    this.onHubPeersChanged,
     this.onConnectionChanged,
   });
 
@@ -33,6 +60,8 @@ class ReverseWsManager {
       onFileOffer;
   final Future<void> Function(PeerDevice peer, IncomingFileOffer offer)
       onImagePush;
+  final void Function(PeerDevice peer, List<HubPeerInfo> peers)?
+      onHubPeersChanged;
   final void Function(String peerId, bool connected)? onConnectionChanged;
 
   final Map<String, _PeerWsSession> _sessions = {};
@@ -151,7 +180,8 @@ class _PeerWsSession {
         },
       );
       final client = HttpClient()
-        ..connectionTimeout = const Duration(seconds: 6);
+        ..connectionTimeout = const Duration(seconds: 6)
+        ..findProxy = (_) => 'DIRECT';
       _httpClient = client;
 
       final headers = <String, dynamic>{
@@ -243,6 +273,14 @@ class _PeerWsSession {
         if (offer.offerId.isNotEmpty) {
           await manager.onImagePush(peer, offer);
         }
+      } else if (type == 'hub_peers' && parsed['peers'] is List) {
+        final rawPeers = parsed['peers'] as List;
+        final peers = rawPeers
+            .whereType<Map<String, dynamic>>()
+            .map(HubPeerInfo.fromJson)
+            .where((p) => p.id.isNotEmpty)
+            .toList();
+        manager.onHubPeersChanged?.call(peer, peers);
       }
     } catch (_) {}
   }

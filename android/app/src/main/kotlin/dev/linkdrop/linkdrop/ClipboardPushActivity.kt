@@ -70,12 +70,33 @@ class ClipboardPushActivity : Activity() {
                     var lastErr: String? = null
                     for (i in 0 until arr.length()) {
                         val item = arr.getJSONObject(i)
-                        val name = item.optString("name", "电脑")
+                        val targetId = item.optString("id", "")
+                        val name = item.optString("name", "设备")
                         val host = item.optString("host", "")
                         val port = item.optInt("port", 53320)
                         val token = item.optString("token", "")
-                        if (host.isEmpty()) continue
-                        val err = postClipboard(host, port, token, bodyJson)
+                        val preferHub = item.optBoolean("preferHub", false)
+                        val hubHost = item.optString("hubHost", "")
+                        val hubPort = item.optInt("hubPort", 53320)
+                        val hubToken = item.optString("hubToken", "")
+                        val canDirect = host.isNotEmpty() && !isVirtualTunIp(host)
+                        val canHub = hubHost.isNotEmpty() && targetId.isNotEmpty()
+                        var err: String? = "无可用地址"
+                        if (preferHub && canHub) {
+                            err = postRelayClipboard(hubHost, hubPort, hubToken, targetId, bodyJson)
+                            if (err != null && canDirect) {
+                                err = postClipboard(host, port, token, bodyJson)
+                            }
+                        } else if (canDirect) {
+                            err = postClipboard(host, port, token, bodyJson)
+                            if (err != null && canHub) {
+                                err = postRelayClipboard(hubHost, hubPort, hubToken, targetId, bodyJson)
+                            }
+                        } else if (canHub) {
+                            err = postRelayClipboard(hubHost, hubPort, hubToken, targetId, bodyJson)
+                        } else {
+                            continue
+                        }
                         if (err == null) okNames.add(name) else lastErr = "$name: $err"
                     }
 
@@ -90,6 +111,17 @@ class ClipboardPushActivity : Activity() {
                     showToast(appCtx, "推送失败：${e.message}")
                 }
             }
+        }
+
+        private fun isVirtualTunIp(host: String): Boolean {
+            return host.startsWith("127.") ||
+                host.startsWith("169.254.") ||
+                host.startsWith("198.18.") ||
+                host.startsWith("198.19.") ||
+                host == "172.19.0.1" ||
+                host == "172.19.0.2" ||
+                host == "172.18.0.1" ||
+                host == "172.18.0.2"
         }
 
         private fun postClipboard(host: String, port: Int, token: String, bodyJson: String): String? {
@@ -112,6 +144,40 @@ class ClipboardPushActivity : Activity() {
                 }
                 val code = conn.responseCode
                 if (code in 200..299) null else "HTTP $code"
+            } catch (e: Exception) {
+                e.message ?: e.javaClass.simpleName
+            } finally {
+                conn?.disconnect()
+            }
+        }
+
+        private fun postRelayClipboard(
+            hubHost: String,
+            hubPort: Int,
+            hubToken: String,
+            targetId: String,
+            bodyJson: String
+        ): String? {
+            var conn: HttpURLConnection? = null
+            return try {
+                val url = URL("http://$hubHost:$hubPort/api/v1/relay/clipboard")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"
+                    connectTimeout = 4000
+                    readTimeout = 4000
+                    doOutput = true
+                    setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                    setRequestProperty("X-LinkDrop-Target-Id", targetId)
+                    if (hubToken.isNotEmpty()) {
+                        setRequestProperty("X-LinkDrop-Token", hubToken)
+                    }
+                }
+                OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use { writer ->
+                    writer.write(bodyJson)
+                    writer.flush()
+                }
+                val code = conn.responseCode
+                if (code in 200..299) null else "Hub HTTP $code"
             } catch (e: Exception) {
                 e.message ?: e.javaClass.simpleName
             } finally {
@@ -248,15 +314,48 @@ class ClipboardPushActivity : Activity() {
                 var lastErr: String? = null
                 for (i in 0 until arr.length()) {
                     val item = arr.getJSONObject(i)
-                    val name = item.optString("name", "电脑")
+                    val targetId = item.optString("id", "")
+                    val name = item.optString("name", "设备")
                     val host = item.optString("host", "")
                     val port = item.optInt("port", 53320)
                     val token = item.optString("token", "")
-                    if (host.isEmpty()) continue
-                    val err = postFile(
-                        host, port, token, selfId, selfName,
-                        stagedFile, stagedName, clipMime, clipKind
-                    )
+                    val preferHub = item.optBoolean("preferHub", false)
+                    val hubHost = item.optString("hubHost", "")
+                    val hubPort = item.optInt("hubPort", 53320)
+                    val hubToken = item.optString("hubToken", "")
+                    val canDirect = host.isNotEmpty() && !isVirtualTunIp(host)
+                    val canHub = hubHost.isNotEmpty() && targetId.isNotEmpty()
+                    var err: String? = "无可用地址"
+                    if (preferHub && canHub) {
+                        err = postRelayFile(
+                            hubHost, hubPort, hubToken, targetId,
+                            selfId, selfName, stagedFile, stagedName, clipMime, clipKind
+                        )
+                        if (err != null && canDirect) {
+                            err = postFile(
+                                host, port, token, selfId, selfName,
+                                stagedFile, stagedName, clipMime, clipKind
+                            )
+                        }
+                    } else if (canDirect) {
+                        err = postFile(
+                            host, port, token, selfId, selfName,
+                            stagedFile, stagedName, clipMime, clipKind
+                        )
+                        if (err != null && canHub) {
+                            err = postRelayFile(
+                                hubHost, hubPort, hubToken, targetId,
+                                selfId, selfName, stagedFile, stagedName, clipMime, clipKind
+                            )
+                        }
+                    } else if (canHub) {
+                        err = postRelayFile(
+                            hubHost, hubPort, hubToken, targetId,
+                            selfId, selfName, stagedFile, stagedName, clipMime, clipKind
+                        )
+                    } else {
+                        continue
+                    }
                     if (err == null) okNames.add(name) else lastErr = "$name: $err"
                 }
                 try { stagedFile.delete() } catch (_: Exception) {}
@@ -319,6 +418,52 @@ class ClipboardPushActivity : Activity() {
             }
             val code = conn.responseCode
             if (code in 200..299) null else "HTTP $code"
+        } catch (e: Exception) {
+            e.message ?: e.javaClass.simpleName
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    private fun postRelayFile(
+        hubHost: String,
+        hubPort: Int,
+        hubToken: String,
+        targetId: String,
+        senderId: String,
+        senderName: String,
+        file: File,
+        fileName: String,
+        mimeType: String,
+        clipKind: String
+    ): String? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val url = URL("http://$hubHost:$hubPort/api/v1/relay/upload")
+            conn = (url.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 5000
+                readTimeout = 30000
+                doOutput = true
+                setFixedLengthStreamingMode(file.length())
+                setRequestProperty("Content-Type", "application/octet-stream")
+                if (hubToken.isNotEmpty()) setRequestProperty("X-LinkDrop-Token", hubToken)
+                setRequestProperty("X-LinkDrop-Target-Id", targetId)
+                setRequestProperty("X-LinkDrop-Sender-Id", senderId)
+                setRequestProperty("X-LinkDrop-Sender-Name", URLEncoder.encode(senderName, "UTF-8"))
+                setRequestProperty("X-LinkDrop-File-Name", URLEncoder.encode(fileName, "UTF-8"))
+                setRequestProperty("X-LinkDrop-File-Size", file.length().toString())
+                setRequestProperty("X-LinkDrop-Mime-Type", mimeType)
+                setRequestProperty("X-LinkDrop-Clip-Kind", clipKind)
+            }
+            FileInputStream(file).use { input ->
+                conn.outputStream.use { output ->
+                    input.copyTo(output, 64 * 1024)
+                    output.flush()
+                }
+            }
+            val code = conn.responseCode
+            if (code in 200..299) null else "Hub HTTP $code"
         } catch (e: Exception) {
             e.message ?: e.javaClass.simpleName
         } finally {

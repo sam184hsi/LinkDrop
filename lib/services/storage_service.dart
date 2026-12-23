@@ -25,6 +25,10 @@ class AppSettings {
     this.deleteImageAfterShare = true,
     this.confirmBeforeReceiveFile = true,
     this.imageMuteUntilMs = 0,
+    this.hubHost = '',
+    this.hubPort = 53320,
+    this.hubToken = '',
+    this.hubName = 'LinkDrop Hub',
   });
 
   final String deviceId;
@@ -47,6 +51,20 @@ class AppSettings {
   final bool confirmBeforeReceiveFile;
   /// Epoch ms until which incoming clipboard screenshots are ignored (0 = active).
   final int imageMuteUntilMs;
+  /// Optional always-reachable LinkDrop Relay Hub (e.g. Tailscale VPS or PC).
+  final String hubHost;
+  final int hubPort;
+  final String hubToken;
+  final String hubName;
+
+  bool get hasHub => hubHost.trim().isNotEmpty;
+
+  HubConfig get hubConfig => HubConfig(
+        host: hubHost.trim(),
+        port: hubPort,
+        token: hubToken.trim(),
+        name: hubName.trim().isNotEmpty ? hubName.trim() : 'LinkDrop Hub',
+      );
 
   bool get isImageReceiveMuted =>
       imageMuteUntilMs > DateTime.now().millisecondsSinceEpoch;
@@ -69,6 +87,11 @@ class AppSettings {
     bool? deleteImageAfterShare,
     bool? confirmBeforeReceiveFile,
     int? imageMuteUntilMs,
+    String? hubHost,
+    int? hubPort,
+    String? hubToken,
+    String? hubName,
+    bool clearHub = false,
   }) {
     return AppSettings(
       deviceId: deviceId ?? this.deviceId,
@@ -93,6 +116,10 @@ class AppSettings {
       confirmBeforeReceiveFile:
           confirmBeforeReceiveFile ?? this.confirmBeforeReceiveFile,
       imageMuteUntilMs: imageMuteUntilMs ?? this.imageMuteUntilMs,
+      hubHost: clearHub ? '' : (hubHost ?? this.hubHost),
+      hubPort: clearHub ? 53320 : (hubPort ?? this.hubPort),
+      hubToken: clearHub ? '' : (hubToken ?? this.hubToken),
+      hubName: clearHub ? 'LinkDrop Hub' : (hubName ?? this.hubName),
     );
   }
 }
@@ -115,6 +142,10 @@ class StorageService {
   static const _kConfirmBeforeReceiveFile =
       'linkdrop_confirm_before_receive_file';
   static const _kImageMuteUntilMs = 'linkdrop_image_mute_until_ms';
+  static const _kHubHost = 'linkdrop_hub_host';
+  static const _kHubPort = 'linkdrop_hub_port';
+  static const _kHubToken = 'linkdrop_hub_token';
+  static const _kHubName = 'linkdrop_hub_name';
   static const _kPeers = 'linkdrop_peers_json';
 
   static String generateRandomToken({int length = 12}) {
@@ -199,6 +230,10 @@ class StorageService {
       confirmBeforeReceiveFile:
           prefs.getBool(_kConfirmBeforeReceiveFile) ?? true,
       imageMuteUntilMs: prefs.getInt(_kImageMuteUntilMs) ?? 0,
+      hubHost: prefs.getString(_kHubHost) ?? '',
+      hubPort: prefs.getInt(_kHubPort) ?? 53320,
+      hubToken: prefs.getString(_kHubToken) ?? '',
+      hubName: prefs.getString(_kHubName) ?? 'LinkDrop Hub',
     );
   }
 
@@ -225,6 +260,20 @@ class StorageService {
     await prefs.setBool(_kDeleteImageAfterShare, s.deleteImageAfterShare);
     await prefs.setBool(_kConfirmBeforeReceiveFile, s.confirmBeforeReceiveFile);
     await prefs.setInt(_kImageMuteUntilMs, s.imageMuteUntilMs);
+    if (s.hubHost.trim().isNotEmpty) {
+      await prefs.setString(_kHubHost, s.hubHost.trim());
+      await prefs.setInt(_kHubPort, s.hubPort);
+      await prefs.setString(_kHubToken, s.hubToken.trim());
+      await prefs.setString(
+        _kHubName,
+        s.hubName.trim().isNotEmpty ? s.hubName.trim() : 'LinkDrop Hub',
+      );
+    } else {
+      await prefs.remove(_kHubHost);
+      await prefs.remove(_kHubPort);
+      await prefs.remove(_kHubToken);
+      await prefs.remove(_kHubName);
+    }
   }
 
   Future<List<PeerDevice>> loadDevices() async {

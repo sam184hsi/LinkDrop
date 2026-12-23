@@ -90,6 +90,98 @@ class DevicePermissions {
   }
 }
 
+class HubConfig {
+  const HubConfig({
+    this.host = '',
+    this.port = 53320,
+    this.token = '',
+    this.name = 'LinkDrop Hub',
+  });
+
+  final String host;
+  final int port;
+  final String token;
+  final String name;
+
+  bool get isConfigured => host.trim().isNotEmpty;
+
+  String get peerId => 'hub-${host.trim()}-$port';
+
+  Uri get baseUri => Uri(scheme: 'http', host: host.trim(), port: port);
+
+  HubConfig copyWith({
+    String? host,
+    int? port,
+    String? token,
+    String? name,
+  }) {
+    return HubConfig(
+      host: host ?? this.host,
+      port: port ?? this.port,
+      token: token ?? this.token,
+      name: name ?? this.name,
+    );
+  }
+
+  PeerDevice toHubPeer() {
+    final trimmedHost = host.trim();
+    return PeerDevice(
+      id: peerId,
+      name: name.trim().isNotEmpty ? name.trim() : trimmedHost,
+      host: trimmedHost,
+      port: port,
+      token: token.trim(),
+      platform: DevicePlatform.linux,
+      isTailscale: PeerDevice.isTailscaleIp(trimmedHost),
+    );
+  }
+
+  String toHubUri() => buildHubUri(
+        host: host.trim(),
+        port: port,
+        token: token.trim(),
+        name: name.trim(),
+      );
+
+  static String buildHubUri({
+    required String host,
+    int port = 53320,
+    required String token,
+    String name = 'LinkDrop Hub',
+  }) {
+    return Uri(
+      scheme: 'linkdrop',
+      host: 'hub',
+      queryParameters: {
+        'host': host.trim(),
+        'port': port.toString(),
+        'token': token.trim(),
+        if (name.trim().isNotEmpty) 'name': name.trim(),
+      },
+    ).toString();
+  }
+
+  static HubConfig? parseHubUri(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || uri.scheme != 'linkdrop' || uri.host != 'hub') {
+      return null;
+    }
+    final host = uri.queryParameters['host']?.trim() ?? '';
+    if (host.isEmpty) return null;
+    final port = int.tryParse(uri.queryParameters['port'] ?? '') ?? 53320;
+    final token = uri.queryParameters['token']?.trim() ?? '';
+    final name = uri.queryParameters['name']?.trim();
+    return HubConfig(
+      host: host,
+      port: port,
+      token: token,
+      name: (name != null && name.isNotEmpty) ? name : host,
+    );
+  }
+}
+
 class PeerDevice {
   const PeerDevice({
     required this.id,
@@ -102,6 +194,8 @@ class PeerDevice {
     this.isFavorite = false,
     this.isTailscale = false,
     this.isOnline = false,
+    this.isDirectOnline = false,
+    this.isHubReachable = false,
     this.latencyMs,
     this.lastSeenMs,
   });
@@ -116,6 +210,8 @@ class PeerDevice {
   final bool isFavorite;
   final bool isTailscale;
   final bool isOnline;
+  final bool isDirectOnline;
+  final bool isHubReachable;
   final int? latencyMs;
   final int? lastSeenMs;
 
@@ -132,6 +228,8 @@ class PeerDevice {
     bool? isFavorite,
     bool? isTailscale,
     bool? isOnline,
+    bool? isDirectOnline,
+    bool? isHubReachable,
     int? latencyMs,
     bool clearLatency = false,
     int? lastSeenMs,
@@ -147,6 +245,8 @@ class PeerDevice {
       isFavorite: isFavorite ?? this.isFavorite,
       isTailscale: isTailscale ?? this.isTailscale,
       isOnline: isOnline ?? this.isOnline,
+      isDirectOnline: isDirectOnline ?? this.isDirectOnline,
+      isHubReachable: isHubReachable ?? this.isHubReachable,
       latencyMs: clearLatency ? null : (latencyMs ?? this.latencyMs),
       lastSeenMs: lastSeenMs ?? this.lastSeenMs,
     );

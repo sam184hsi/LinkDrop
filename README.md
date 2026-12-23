@@ -23,8 +23,9 @@
   - 软件内点击复制不触发再广播；Linux GTK3 写入采用 X11 同步 + `READY` 握手与代数锁；按来源设备追踪文本/图片/文件，自动同步绝不将收到的内容反弹回原发送设备。
 - **按设备精细权限控制 & 暖灰毛玻璃全端 UI**：
   - 为每台设备独立配置「允许收文件 / 发出剪贴板 / 接收剪贴板」，桌面端采用毛玻璃侧边栏，移动端采用底部悬浮胶囊导航。
-- **Tailscale 原生友好 & 纯 Dart 流式传输内核**：
-  - 桌面端支持一键读取本机 `tailscale status --json` 导入设备；支持 `linkdrop://pair?...` 一键双向配对与 Token 校验。
+- **Tailscale 原生友好 & Hub 自动中转（跨网 / 双手机互传）**：
+  - 桌面端支持一键读取本机 `tailscale status --json` 导入设备；自动过滤 `tun0`/`172.19.0.1` 等 VPN 虚拟网卡地址防止自环；支持 `linkdrop://pair?...` 一键双向配对与 Token 校验。
+  - 内置 **Hub 自动中转模式**：提供零依赖轻量中转服务端 [`server/linkdrop_hub.js`](server/linkdrop_hub.js)（Node.js 16+，约 12 MB 内存，仅监听 Tailscale 网卡）；在校园网 AP 隔离、4G/5G 或双手机运行 Clash Meta 出站 Tailscale 时自动发现设备并中转剪贴板、原图/动态照片与文件，直连可用时仍优先直连。
   - 通过「传输」页或系统分享发送大文件不限大小、流式分块读写不爆内存；同时提供独立命令行 + 本地 Web 控制台 `bin/linkdrop_server.dart`。
 
 ## 快速开始
@@ -39,6 +40,17 @@ dart run bin/linkdrop_server.dart --port 53320
 - 打印本机 `linkdrop://pair?...` 配对链接（手机端粘贴添加后自动触发**双向配对**，手机立即出现在电脑端）；
 - 在本机开启受 `Host` / `Origin` / `Sec-Fetch-Site` + 一次性会话 `X-Console-Token` 保护的可视化控制台 **`http://127.0.0.1:53320/`**，可直接拖拽文件发往手机、收发剪贴板；
 - 自动对接系统剪贴板（Linux / Windows / macOS）：手机推过来的文本直接 `Ctrl+V` 即可粘贴，电脑 `Ctrl+C` 自动推送到手机。
+
+### 1.5 可选：自建 24 小时中转 Hub（解决双手机 / 校园网隔离 / 5G 互传）
+```bash
+# 在任意已加入 Tailscale 的 Linux 服务器上运行（仅绑定 Tailscale IP，零公网暴露）
+node server/linkdrop_hub.js \
+  --bind <你的 Tailscale IP> \
+  --port 53320 \
+  --name my-hub \
+  --token-file /etc/linkdrop-hub/token
+```
+启动后会打印一条 `linkdrop://hub?...` 链接，在各台设备的 **设置 → 中转 Hub**（或「设备 → 添加」）粘贴即可自动发现同 Hub 下的全部设备并在直连不可达时自动中转。
 
 ### 2. 构建 Android APK
 ```bash

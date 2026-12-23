@@ -22,9 +22,9 @@ A cross-platform peer-to-peer file and rich clipboard sync app built with **Flut
   - **SAF Persistent Storage**: choose any user folder (e.g. `Download`) via `ACTION_OPEN_DOCUMENT_TREE` on Android 11–15+.
 - **Three-Layer Echo / Loop Prevention**
   - In-app copy actions never re-broadcast, Linux GTK3 writes use an explicit X11 sync + `READY` handshake with generation epochs, and origin-device tracking ensures received text, images, and files are never bounced back to their sender during auto-sync.
-- **Per-Device Permissions & Tailscale-Native Discovery**
-  - Independently toggle file receiving, outbound clipboard, and inbound clipboard per peer.
-  - Desktop clients can import peers directly from `tailscale status --json`, with one-click bidirectional `linkdrop://pair?...` pairing and token authentication.
+- **Tailscale-Native Discovery & Hub Auto-Relay (Phone ↔ Phone Across NAT / Isolated Wi-Fi)**
+  - Desktop clients can import peers directly from `tailscale status --json`; automatically filters virtual VPN/TUN interfaces (such as Clash `tun0` / `172.19.0.1`) to avoid self-looping; supports one-click `linkdrop://pair?...` pairing.
+  - Includes a zero-dependency Relay Hub ([`server/linkdrop_hub.js`](server/linkdrop_hub.js), Node.js 16+, ~12 MB RAM, bindable strictly to your Tailscale IP) for automatic peer discovery and fallback relay of clipboard, photos/motion photos, and files whenever direct TCP isn't possible (e.g. outbound-only Clash Meta Tailscale, AP-isolated campus Wi-Fi, or 4G/5G).
 - **Streaming Dart Core + Standalone CLI / Local Web Console**
   - Large files (no hard size limit via the Transfer tab or Share menu) stream in chunks without buffering in memory. Includes a headless/local web console at `bin/linkdrop_server.dart`.
 
@@ -40,6 +40,17 @@ Once started, it:
 - Prints a `linkdrop://pair?...` pairing URI (pasting it on your phone triggers automatic **bidirectional pairing**);
 - Serves a local-only Web Console at **`http://127.0.0.1:53320/`** protected by strict `Host` / `Origin` / `Sec-Fetch-Site` validation and a per-session `X-Console-Token` against CSRF and DNS rebinding;
 - Hooks directly into your OS clipboard (Linux / Windows / macOS) for bidirectional text, screenshot, and file sync.
+
+### 1.5 Optional: 24/7 Self-Hosted Relay Hub (Phone ↔ Phone / Isolated Wi-Fi / 5G)
+```bash
+# Run on any Tailscale-connected Linux VPS (bind strictly to your Tailscale IP)
+node server/linkdrop_hub.js \
+  --bind <your-tailscale-ip> \
+  --port 53320 \
+  --name my-hub \
+  --token-file /etc/linkdrop-hub/token
+```
+Paste the printed `linkdrop://hub?...` URI into **Settings → Relay Hub** (or **Devices → Add**) on each device for instant peer discovery and automatic fallback relay.
 
 ### 2. Build Android APK
 ```bash

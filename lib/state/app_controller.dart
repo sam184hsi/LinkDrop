@@ -181,7 +181,7 @@ class AppController extends ChangeNotifier {
       (Platform.isLinux || Platform.isWindows || Platform.isMacOS) &&
       _richClipboard.isSupported;
 
-  bool get _shouldMaintainReverseWs => Platform.isAndroid || Platform.isIOS;
+  bool get _isMobilePlatform => Platform.isAndroid || Platform.isIOS;
 
   bool isPeerConnectedViaReverseWs(String peerId) =>
       (_server?.isPeerConnectedViaWs(peerId) ?? false) ||
@@ -197,9 +197,14 @@ class AppController extends ChangeNotifier {
   final List<ClipboardEntry> _clipboardHistory = [];
   final List<IncomingFileOffer> _pendingFileOffers = [];
   final Map<String, int> _offerNotifIds = {};
+  final Map<String, HubPeerInfo> _hubPeers = {};
+  final Set<String> _directOnlinePeerIds = {};
   IncomingSharePayload? _pendingShare;
   String? _serverError;
   String? _lastSyncError;
+  bool _hubConnected = false;
+  String? _hubError;
+  int? _hubLatencyMs;
   bool _probing = false;
 
   bool get initialized => _initialized;
@@ -216,7 +221,31 @@ class AppController extends ChangeNotifier {
   int? get boundPort => _server?.boundPort;
   String? get serverError => _serverError;
   String? get lastSyncError => _lastSyncError;
+  bool get hubConnected => _hubConnected;
+  String? get hubError => _hubError;
+  int? get hubLatencyMs => _hubLatencyMs;
+  int get hubOnlinePeerCount => _hubPeers.length;
   bool get probing => _probing;
+
+  bool _isHubPeerId(String peerId) =>
+      _settings != null &&
+      _settings!.hasHub &&
+      peerId == _settings!.hubConfig.peerId;
+
+  bool isPeerReachableViaHub(String peerId) =>
+      _settings != null &&
+      _settings!.hasHub &&
+      _hubConnected &&
+      _hubPeers.containsKey(peerId);
+
+  bool _shouldTryDirectFirst(PeerDevice target) {
+    if (target.host.isEmpty ||
+        TailscaleDiscovery.isVirtualTunnelIp(target.host)) {
+      return false;
+    }
+    return _directOnlinePeerIds.contains(target.id) ||
+        !isPeerReachableViaHub(target.id);
+  }
 
   void clearLastSyncError() {
     if (_lastSyncError != null) {
@@ -292,18 +321,17 @@ class AppController extends ChangeNotifier {
     );
 
     await restartServer();
-    if (_shouldMaintainReverseWs) {
-      _reverseWs = ReverseWsManager(
-        selfIdProvider: () => settings.deviceId,
-        selfNameProvider: () => settings.deviceName,
-        selfPlatformProvider: StorageService.currentPlatform,
-        onClipboard: _handleReverseWsClipboard,
-        onFileOffer: _handleReverseWsFileOffer,
-        onImagePush: _handleReverseWsImagePush,
-        onConnectionChanged: _handlePeerWsConnectionChanged,
-      );
-      _syncReverseWsPeers();
-    }
+    _reverseWs = ReverseWsManager(
+      selfIdProvider: () => settings.deviceId,
+      selfNameProvider: () => settings.deviceName,
+      selfPlatformProvider: StorageService.currentPlatform,
+      onClipboard: _handleReverseWsClipboard,
+      onFileOffer: _handleReverseWsFileOffer,
+      onImagePush: _handleReverseWsImagePush,
+      onHubPeersChanged: _handleHubPeersChanged,
+      onConnectionChanged: _handlePeerWsConnectionChanged,
+    );
+    _syncReverseWsPeers();
     if (Platform.isAndroid && settings.keepAliveInBackground) {
       unawaited(
         _nativeBridge.startKeepAlive(
@@ -429,6 +457,7 @@ class AppController extends ChangeNotifier {
             ? mimeType
             : 'image/png',
         writeClipboard: false,
+        trackAsTemp: clipKind == 'clipboard_image',
       );
       if (res.mediaUri != null && res.mediaUri!.isNotEmpty) {
         return res.mediaUri;
@@ -522,38 +551,81 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> refreshAllDevices() async {
-    if (_probing || _devices.isEmpty) return;
+    if (_probing) return;
+    if (_devices.isEmpty && !settings.hasHub) return;
     _probing = true;
     notifyListeners();
     try {
-      final updated = await Future.wait(
-        _devices.map((d) async {
-          final res = await _client.probe(d);
-          if (res.online) {
-            final remoteId = res.remoteInfo?['deviceId'] as String?;
-            final remotePlatform = res.remoteInfo?['platform'] as String?;
+      if (settings.hasHub) {
+        final hubProbe = await _client.probeHub(settings.hubConfig);
+        if (hubProbe.ok) {
+          _hubLatencyMs = hubProbe.latencyMs;
+          _hubError = null;
+        } else {
+          _hubLatencyMs = null;
+          _hubError = hubProbe.error;
+        }
+      } else {
+        _hubLatencyMs = null;
+        _hubError = null;
+      }
+
+      if (_devices.isNotEmpty) {
+        final nextDirectIds = <String>{};
+        final updated = await Future.wait(
+          _devices.map((d) async {
+            final hubOk = isPeerReachableViaHub(d.id);
+            final skipDirect = d.host.isEmpty ||
+                TailscaleDiscovery.isVirtualTunnelIp(d.host);
+            if (!skipDirect) {
+              final res = await _client.probe(d);
+              final remoteId = res.remoteInfo?['deviceId'] as String?;
+              final isSelfLoop =
+                  remoteId != null && remoteId == settings.deviceId;
+              if (res.online && !isSelfLoop) {
+                final remotePlatform = res.remoteInfo?['platform'] as String?;
+                final resolvedId =
+                    (remoteId != null && remoteId.isNotEmpty) ? remoteId : d.id;
+                nextDirectIds.add(resolvedId);
+                return d.copyWith(
+                  id: resolvedId,
+                  platform: d.platform == DevicePlatform.unknown &&
+                          remotePlatform != null
+                      ? DevicePlatform.fromString(remotePlatform)
+                      : d.platform,
+                  isOnline: true,
+                  isDirectOnline: true,
+                  isHubReachable: hubOk,
+                  latencyMs: res.latencyMs,
+                  lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+                );
+              }
+            }
+            final wsOk = isPeerConnectedViaReverseWs(d.id);
+            if (wsOk || hubOk) {
+              return d.copyWith(
+                isOnline: true,
+                isDirectOnline: false,
+                isHubReachable: hubOk,
+                clearLatency: true,
+                lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+              );
+            }
             return d.copyWith(
-              id: (remoteId != null && remoteId.isNotEmpty) ? remoteId : d.id,
-              platform: d.platform == DevicePlatform.unknown &&
-                      remotePlatform != null
-                  ? DevicePlatform.fromString(remotePlatform)
-                  : d.platform,
-              isOnline: true,
-              latencyMs: res.latencyMs,
-              lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+              isOnline: false,
+              isDirectOnline: false,
+              isHubReachable: false,
+              clearLatency: true,
             );
-          }
-          if (isPeerConnectedViaReverseWs(d.id)) {
-            return d.copyWith(
-              isOnline: true,
-              lastSeenMs: DateTime.now().millisecondsSinceEpoch,
-            );
-          }
-          return d.copyWith(isOnline: false, clearLatency: true);
-        }),
-      );
-      _devices = _sortDevices(updated);
-      await _storage.saveDevices(_devices);
+          }),
+        );
+        _directOnlinePeerIds
+          ..clear()
+          ..addAll(nextDirectIds);
+        _devices = _sortDevices(updated);
+        await _storage.saveDevices(_devices);
+        unawaited(_syncNativeQuickPush());
+      }
       _syncReverseWsPeers();
     } finally {
       _probing = false;
@@ -562,18 +634,46 @@ class AppController extends ChangeNotifier {
   }
 
   void _syncReverseWsPeers() {
-    if (!_shouldMaintainReverseWs || _reverseWs == null) return;
-    final targets = _devices
-        .where(
-          (d) =>
-              d.host.isNotEmpty &&
-              (d.permissions.receiveClipboard || d.permissions.allowReceiveFiles),
-        )
-        .toList();
+    if (_reverseWs == null || _settings == null) return;
+    final targets = <PeerDevice>[];
+    if (_isMobilePlatform) {
+      for (final d in _devices) {
+        if (d.host.isNotEmpty &&
+            !TailscaleDiscovery.isVirtualTunnelIp(d.host) &&
+            (d.permissions.receiveClipboard || d.permissions.allowReceiveFiles)) {
+          targets.add(d);
+        }
+      }
+    }
+    if (settings.hasHub) {
+      targets.add(settings.hubConfig.toHubPeer());
+    }
     _reverseWs!.syncPeers(targets);
   }
 
   void _handlePeerWsConnectionChanged(String peerId, bool connected) {
+    if (_isHubPeerId(peerId)) {
+      _hubConnected = connected;
+      if (connected) {
+        _hubError = null;
+      } else {
+        _hubPeers.clear();
+        _devices = _sortDevices(
+          _devices.map((d) {
+            final stillOnline =
+                d.isDirectOnline || isPeerConnectedViaReverseWs(d.id);
+            return d.copyWith(
+              isHubReachable: false,
+              isOnline: stillOnline,
+            );
+          }).toList(),
+        );
+        unawaited(_syncNativeQuickPush());
+      }
+      notifyListeners();
+      return;
+    }
+
     final idx = _devices.indexWhere((d) => d.id == peerId);
     if (idx < 0) return;
     final current = _devices[idx];
@@ -591,12 +691,99 @@ class AppController extends ChangeNotifier {
     }
   }
 
+  void _handleHubPeersChanged(PeerDevice hubPeer, List<HubPeerInfo> peers) {
+    if (!_isHubPeerId(hubPeer.id)) return;
+    _hubConnected = true;
+    _hubError = null;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final nextMap = <String, HubPeerInfo>{};
+    for (final p in peers) {
+      if (p.id.isEmpty || p.id == settings.deviceId) continue;
+      nextMap[p.id] = p;
+    }
+    _hubPeers
+      ..clear()
+      ..addAll(nextMap);
+
+    final updated = [..._devices];
+    var shouldPersist = false;
+
+    for (var i = 0; i < updated.length; i++) {
+      final d = updated[i];
+      final hp = nextMap[d.id];
+      if (hp != null) {
+        final clearBrokenHost = TailscaleDiscovery.isVirtualTunnelIp(d.host);
+        if (clearBrokenHost) shouldPersist = true;
+        updated[i] = d.copyWith(
+          name: d.name.isEmpty || d.name == d.host ? hp.name : d.name,
+          host: clearBrokenHost ? '' : d.host,
+          isTailscale:
+              clearBrokenHost ? false : PeerDevice.isTailscaleIp(d.host),
+          platform: d.platform == DevicePlatform.unknown
+              ? hp.platform
+              : d.platform,
+          isOnline: true,
+          isHubReachable: true,
+          lastSeenMs: nowMs,
+        );
+      } else if (d.isHubReachable) {
+        final stillOnline =
+            d.isDirectOnline || isPeerConnectedViaReverseWs(d.id);
+        updated[i] = d.copyWith(
+          isHubReachable: false,
+          isOnline: stillOnline,
+        );
+      }
+    }
+
+    for (final hp in nextMap.values) {
+      final exists = updated.any((d) => d.id == hp.id);
+      if (!exists) {
+        updated.add(
+          PeerDevice(
+            id: hp.id,
+            name: hp.name,
+            host: '',
+            port: 53320,
+            token: '',
+            platform: hp.platform,
+            isOnline: true,
+            isHubReachable: true,
+            lastSeenMs: nowMs,
+          ),
+        );
+        shouldPersist = true;
+      }
+    }
+
+    _devices = _sortDevices(updated);
+    if (shouldPersist) {
+      unawaited(_storage.saveDevices(_devices));
+    }
+    unawaited(_syncNativeQuickPush());
+    notifyListeners();
+  }
+
+  DevicePermissions _resolveReverseWsPermissions(
+    PeerDevice tunnelPeer,
+    String senderId,
+  ) {
+    if (_isHubPeerId(tunnelPeer.id)) {
+      final match = _devices.where((d) => d.id == senderId).firstOrNull;
+      if (match != null) return match.permissions;
+      // Authenticated through our private Hub token; allow if hub_peers hasn't
+      // finished auto-adding this peer yet.
+      return const DevicePermissions();
+    }
+    return _lookupPermissions(senderId);
+  }
+
   Future<void> _handleReverseWsClipboard(
     PeerDevice peer,
     ClipboardEntry entry,
   ) async {
     if (entry.originDeviceId == settings.deviceId) return;
-    final perms = _lookupPermissions(entry.originDeviceId);
+    final perms = _resolveReverseWsPermissions(peer, entry.originDeviceId);
     if (!settings.globalAcceptClipboard || !perms.receiveClipboard) return;
     await _handleIncomingClipboard(entry);
   }
@@ -606,7 +793,7 @@ class AppController extends ChangeNotifier {
     IncomingFileOffer offer,
   ) async {
     if (offer.senderId == settings.deviceId) return;
-    final perms = _lookupPermissions(offer.senderId);
+    final perms = _resolveReverseWsPermissions(peer, offer.senderId);
     if (!settings.globalAcceptFiles || !perms.allowReceiveFiles) return;
     await _handleIncomingFileOffer(offer);
   }
@@ -617,7 +804,7 @@ class AppController extends ChangeNotifier {
   ) async {
     if (offer.senderId == settings.deviceId) return;
     if (settings.isImageReceiveMuted) return;
-    final perms = _lookupPermissions(offer.senderId);
+    final perms = _resolveReverseWsPermissions(peer, offer.senderId);
     if (!settings.globalAcceptFiles || !perms.allowReceiveFiles) return;
     final nowMs = DateTime.now().millisecondsSinceEpoch;
     if (_handledOfferIds.contains(offer.offerId)) return;
@@ -685,14 +872,26 @@ class AppController extends ChangeNotifier {
     PeerDevice device, {
     bool notifyRemote = true,
   }) async {
+    if (device.id.isNotEmpty && device.id == settings.deviceId) {
+      return;
+    }
+    final cleanedHost = TailscaleDiscovery.isVirtualTunnelIp(device.host)
+        ? ''
+        : device.host.trim();
     final idx = _devices.indexWhere(
       (d) =>
           (device.id.isNotEmpty && d.id == device.id) ||
-          (d.host == device.host && d.port == device.port),
+          (cleanedHost.isNotEmpty &&
+              d.host == cleanedHost &&
+              d.port == device.port),
     );
     final normalized = device.copyWith(
-      id: device.id.isNotEmpty ? device.id : 'peer-${device.host}-${device.port}',
-      isTailscale: PeerDevice.isTailscaleIp(device.host),
+      id: device.id.isNotEmpty
+          ? device.id
+          : 'peer-${cleanedHost.isNotEmpty ? cleanedHost : device.name}-${device.port}',
+      host: cleanedHost,
+      isTailscale: PeerDevice.isTailscaleIp(cleanedHost),
+      isHubReachable: isPeerReachableViaHub(device.id),
     );
     final next = [..._devices];
     if (idx >= 0) {
@@ -710,16 +909,38 @@ class AppController extends ChangeNotifier {
     unawaited(_syncNativeQuickPush());
     _syncReverseWsPeers();
     notifyListeners();
-    if (notifyRemote) {
+    if (notifyRemote && normalized.host.isNotEmpty) {
       unawaited(pairBackToDevice(normalized));
     }
     unawaited(refreshAllDevices());
   }
 
   Future<({bool ok, String? error})> pairBackToDevice(PeerDevice target) async {
+    if (target.host.isEmpty ||
+        TailscaleDiscovery.isVirtualTunnelIp(target.host)) {
+      if (isPeerReachableViaHub(target.id)) {
+        return (ok: true, error: null);
+      }
+      return (
+        ok: false,
+        error: target.host.isEmpty
+            ? '该设备仅通过 Hub 中转，无需手动同步本机地址'
+            : '目标地址 ${target.host} 是 VPN 虚拟网卡地址，无法直连；请刷新对方配对码或配置中转 Hub',
+      );
+    }
+    if (!_directOnlinePeerIds.contains(target.id)) {
+      final probe = await _client.probe(target);
+      final remoteId = probe.remoteInfo?['deviceId'] as String?;
+      if (probe.online && remoteId == settings.deviceId) {
+        return (
+          ok: false,
+          error: '地址 ${target.host} 指向本机自身（常见于 Clash 虚拟网卡 172.19.0.1），请改用真实 IP 或中转 Hub',
+        );
+      }
+    }
     await refreshLocalIps();
     if (preferredLocalIp == '127.0.0.1') {
-      return (ok: false, error: 'No non-loopback local IP found');
+      return (ok: false, error: '未检测到可用的局域网或 Tailscale IP');
     }
     return _client.pairWith(
       target: target,
@@ -732,12 +953,73 @@ class AppController extends ChangeNotifier {
     );
   }
 
+  Future<({bool ok, int? latencyMs, String? error})> updateHubConfig(
+    HubConfig? config,
+  ) async {
+    final clear = config == null || !config.isConfigured;
+    final next = clear
+        ? settings.copyWith(clearHub: true)
+        : settings.copyWith(
+            hubHost: config.host.trim(),
+            hubPort: config.port,
+            hubToken: config.token.trim(),
+            hubName: config.name.trim().isNotEmpty
+                ? config.name.trim()
+                : config.host.trim(),
+          );
+    _settings = next;
+    await _storage.saveSettings(next);
+    if (clear) {
+      _hubConnected = false;
+      _hubLatencyMs = null;
+      _hubError = null;
+      _hubPeers.clear();
+      _devices = _sortDevices(
+        _devices
+            .map(
+              (d) => d.copyWith(
+                isHubReachable: false,
+                isOnline: d.isDirectOnline || isPeerConnectedViaReverseWs(d.id),
+              ),
+            )
+            .toList(),
+      );
+      _syncReverseWsPeers();
+      unawaited(_syncNativeQuickPush());
+      notifyListeners();
+      return (ok: true, latencyMs: null, error: null);
+    }
+
+    _syncReverseWsPeers();
+    unawaited(_syncNativeQuickPush());
+    notifyListeners();
+
+    final probe = await _client.probeHub(next.hubConfig);
+    if (probe.ok) {
+      _hubLatencyMs = probe.latencyMs;
+      _hubError = null;
+      if (probe.hubName != null &&
+          probe.hubName!.trim().isNotEmpty &&
+          (next.hubName == next.hubHost || next.hubName == 'LinkDrop Hub')) {
+        _settings = _settings!.copyWith(hubName: probe.hubName!.trim());
+        await _storage.saveSettings(_settings!);
+      }
+      _reverseWs?.reconnectNow();
+    } else {
+      _hubLatencyMs = null;
+      _hubError = probe.error;
+    }
+    notifyListeners();
+    return (ok: probe.ok, latencyMs: probe.latencyMs, error: probe.error);
+  }
+
   Future<void> _syncNativeQuickPush() {
     if (_settings == null) return Future.value();
     return _nativeBridge.syncQuickPushConfig(
       deviceId: settings.deviceId,
       deviceName: settings.deviceName,
       devices: _devices,
+      hub: settings.hasHub ? settings.hubConfig : null,
     );
   }
 
@@ -849,11 +1131,12 @@ class AppController extends ChangeNotifier {
       ),
     );
 
-    // When sending from desktop to a mobile device (or any peer connected via
-    // reverse WebSocket), send a lightweight offer first so the peer can confirm
-    // before streaming bytes over an outbound pull.
+    // 1. Direct reverse WebSocket tunnel initiated by the target (e.g. PC -> Phone).
     final wsConnected = _server?.isPeerConnectedViaWs(target.id) ?? false;
-    if ((target.platform == DevicePlatform.android || wsConnected) &&
+    final hubReachable = isPeerReachableViaHub(target.id);
+    final tryDirect = _shouldTryDirectFirst(target);
+
+    if ((wsConnected || (tryDirect && target.platform == DevicePlatform.android)) &&
         _server != null &&
         (wsConnected || preferredLocalIp != '127.0.0.1')) {
       final offerId = _server!.registerOutgoingOffer(
@@ -892,60 +1175,114 @@ class AppController extends ChangeNotifier {
           bytesSent: 0,
         );
       }
-      final offerRes = await _client.sendFileOffer(target: target, offer: offer);
-      if (offerRes.ok) {
-        _updateTransfer(
-          transferId,
-          transferredBytes: totalBytes,
-          status: TransferStatus.completed,
-          savedPath: '已推送通知到 ${target.name}，等待确认接收',
-        );
-        return FileUploadResult(
-          ok: true,
-          fileName: fileName,
-          savedPath: '已发送接收询问',
-          bytesSent: 0,
-        );
+      if (tryDirect) {
+        final offerRes =
+            await _client.sendFileOffer(target: target, offer: offer);
+        if (offerRes.ok) {
+          _updateTransfer(
+            transferId,
+            transferredBytes: totalBytes,
+            status: TransferStatus.completed,
+            savedPath: '已推送通知到 ${target.name}，等待确认接收',
+          );
+          return FileUploadResult(
+            ok: true,
+            fileName: fileName,
+            savedPath: '已发送接收询问',
+            bytesSent: 0,
+          );
+        }
+        if (!offerRes.unsupported && !hubReachable) {
+          _updateTransfer(
+            transferId,
+            status: TransferStatus.failed,
+            errorMessage: offerRes.error,
+          );
+          return FileUploadResult(
+            ok: false,
+            fileName: fileName,
+            error: offerRes.error,
+          );
+        }
       }
-      if (!offerRes.unsupported) {
-        _updateTransfer(
-          transferId,
-          status: TransferStatus.failed,
-          errorMessage: offerRes.error,
-        );
-        return FileUploadResult(
-          ok: false,
-          fileName: fileName,
-          error: offerRes.error,
-        );
-      }
-      // Fall through to direct upload for older peers that return 404.
+      // Fall through to direct upload or Hub relay.
     }
 
-    final result = await _client.sendFile(
-      target: target,
-      senderId: settings.deviceId,
-      senderName: settings.deviceName,
-      filePath: filePath,
-      fileName: fileName,
-      mimeType: mimeType,
-      onProgress: (sent, total) {
+    // 2. Direct HTTP upload when direct path is preferred.
+    if (tryDirect) {
+      final result = await _client.sendFile(
+        target: target,
+        senderId: settings.deviceId,
+        senderName: settings.deviceName,
+        filePath: filePath,
+        fileName: fileName,
+        mimeType: mimeType,
+        onProgress: (sent, total) {
+          _updateTransfer(
+            transferId,
+            transferredBytes: sent,
+            status: TransferStatus.transferring,
+          );
+        },
+      );
+      if (result.ok || !hubReachable) {
         _updateTransfer(
           transferId,
-          transferredBytes: sent,
-          status: TransferStatus.transferring,
+          transferredBytes: result.ok ? totalBytes : null,
+          status: result.ok ? TransferStatus.completed : TransferStatus.failed,
+          savedPath: result.savedPath,
+          errorMessage: result.error,
         );
-      },
-    );
+        return result;
+      }
+    }
 
+    // 3. Hub Auto-Relay (instant when direct is unavailable, e.g. Phone <-> Phone
+    //    behind Clash Meta outbound-only Tailscale or AP-isolated campus Wi-Fi).
+    if (hubReachable) {
+      final relayResult = await _client.sendRelayFile(
+        hub: settings.hubConfig,
+        targetId: target.id,
+        senderId: settings.deviceId,
+        senderName: settings.deviceName,
+        filePath: filePath,
+        fileName: fileName,
+        mimeType: mimeType,
+        clipKind: 'file',
+        onProgress: (sent, total) {
+          _updateTransfer(
+            transferId,
+            transferredBytes: sent,
+            status: TransferStatus.transferring,
+          );
+        },
+      );
+      _updateTransfer(
+        transferId,
+        transferredBytes: relayResult.ok ? totalBytes : null,
+        status:
+            relayResult.ok ? TransferStatus.completed : TransferStatus.failed,
+        savedPath: relayResult.ok
+            ? '已通过 Hub 发给 ${target.name}'
+            : relayResult.savedPath,
+        errorMessage: relayResult.error,
+      );
+      return relayResult;
+    }
+
+    final noRouteErr = target.host.isEmpty
+        ? '目标设备当前离线，且未通过中转 Hub 在线'
+        : '无法直连 ${target.host}:${target.port}，且未通过中转 Hub 在线';
     _updateTransfer(
       transferId,
-      transferredBytes: result.ok ? totalBytes : null,
-      status: result.ok ? TransferStatus.completed : TransferStatus.failed,
-      savedPath: result.savedPath,
-      errorMessage: result.error,
+      status: TransferStatus.failed,
+      errorMessage: noRouteErr,
     );
-    return result;
+    return FileUploadResult(
+      ok: false,
+      fileName: fileName,
+      error: noRouteErr,
+    );
   }
 
   Future<({int succeeded, int failed, String? lastError})> sendSharePayloadTo(
@@ -1006,11 +1343,27 @@ class AppController extends ChangeNotifier {
       _addClipboardHistory(entry);
       return (ok: true, error: null);
     }
-    final res = await _client.sendClipboard(target: target, entry: entry);
-    if (res.ok) {
-      _addClipboardHistory(entry);
+    final hubReachable = isPeerReachableViaHub(target.id);
+    if (_shouldTryDirectFirst(target)) {
+      final res = await _client.sendClipboard(target: target, entry: entry);
+      if (res.ok) {
+        _addClipboardHistory(entry);
+        return res;
+      }
+      if (!hubReachable) return res;
     }
-    return res;
+    if (hubReachable) {
+      final relayRes = await _client.sendRelayClipboard(
+        hub: settings.hubConfig,
+        targetId: target.id,
+        entry: entry,
+      );
+      if (relayRes.ok) {
+        _addClipboardHistory(entry);
+      }
+      return relayRes;
+    }
+    return (ok: false, error: '目标设备离线，且未连接到中转 Hub');
   }
 
   Future<ClipboardPushReport> pushCurrentClipboardNow() async {
@@ -1444,7 +1797,11 @@ class AppController extends ChangeNotifier {
     }
 
     if (Platform.isAndroid) {
-      final prefix = offer.clipKind == 'clipboard_file' ? '电脑复制文件' : '电脑发来文件';
+      final fromLabel =
+          offer.senderName.isNotEmpty ? offer.senderName : '对方';
+      final prefix = offer.clipKind == 'clipboard_file'
+          ? '$fromLabel 复制文件'
+          : '$fromLabel 发来文件';
       final notifId = await _nativeBridge.notifyFileOfferEvent(
         offerId: offer.offerId,
         title: '$prefix · ${offer.formattedSize}',
@@ -1800,21 +2157,48 @@ class AppController extends ChangeNotifier {
               return;
             }
           }
-          final res = await _client.sendFile(
-            target: target,
-            senderId: settings.deviceId,
-            senderName: settings.deviceName,
-            filePath: previewPath,
-            fileName: fileName,
-            mimeType: snap.imageMimeType,
-            clipKind: 'clipboard_image',
-          );
-          if (res.ok && res.ignoredReason != 'image_muted') {
-            okCount++;
-          } else if (!res.ok) {
-            failCount++;
-            lastError = '${target.name}: ${res.error ?? "失败"}';
+          final hubReachable = isPeerReachableViaHub(target.id);
+          if (_shouldTryDirectFirst(target)) {
+            final res = await _client.sendFile(
+              target: target,
+              senderId: settings.deviceId,
+              senderName: settings.deviceName,
+              filePath: previewPath,
+              fileName: fileName,
+              mimeType: snap.imageMimeType,
+              clipKind: 'clipboard_image',
+            );
+            if (res.ok) {
+              if (res.ignoredReason != 'image_muted') okCount++;
+              return;
+            }
+            if (!hubReachable) {
+              failCount++;
+              lastError = '${target.name}: ${res.error ?? "失败"}';
+              return;
+            }
           }
+          if (hubReachable) {
+            final relayRes = await _client.sendRelayFile(
+              hub: settings.hubConfig,
+              targetId: target.id,
+              senderId: settings.deviceId,
+              senderName: settings.deviceName,
+              filePath: previewPath,
+              fileName: fileName,
+              mimeType: snap.imageMimeType,
+              clipKind: 'clipboard_image',
+            );
+            if (relayRes.ok) {
+              okCount++;
+            } else {
+              failCount++;
+              lastError = '${target.name}: ${relayRes.error ?? "Hub 中转失败"}';
+            }
+            return;
+          }
+          failCount++;
+          lastError = '${target.name}: 离线';
         }),
       );
       if (okCount > 0) {
@@ -1892,8 +2276,10 @@ class AppController extends ChangeNotifier {
           fileTargets.map((target) async {
             final wsConnected =
                 _server?.isPeerConnectedViaWs(target.id) ?? false;
+            final hubReachable = isPeerReachableViaHub(target.id);
+            final tryDirect = _shouldTryDirectFirst(target);
             if (offerId != null &&
-                (wsConnected || preferredLocalIp != '127.0.0.1')) {
+                (wsConnected || (tryDirect && preferredLocalIp != '127.0.0.1'))) {
               final offer = IncomingFileOffer(
                 offerId: offerId,
                 senderId: settings.deviceId,
@@ -1916,35 +2302,64 @@ class AppController extends ChangeNotifier {
                 sentAny = true;
                 return;
               }
-              final offerRes =
-                  await _client.sendFileOffer(target: target, offer: offer);
-              if (offerRes.ok) {
+              if (tryDirect) {
+                final offerRes =
+                    await _client.sendFileOffer(target: target, offer: offer);
+                if (offerRes.ok) {
+                  okCount++;
+                  sentAny = true;
+                  return;
+                }
+                if (!offerRes.unsupported && !hubReachable) {
+                  failCount++;
+                  lastError = '${target.name}: ${offerRes.error ?? "失败"}';
+                  return;
+                }
+              }
+            }
+            if (tryDirect) {
+              final res = await _client.sendFile(
+                target: target,
+                senderId: settings.deviceId,
+                senderName: settings.deviceName,
+                filePath: file.path,
+                fileName: fileName,
+                mimeType: mime,
+                clipKind: 'clipboard_file',
+              );
+              if (res.ok) {
                 okCount++;
                 sentAny = true;
                 return;
               }
-              if (!offerRes.unsupported) {
+              if (!hubReachable) {
                 failCount++;
-                lastError = '${target.name}: ${offerRes.error ?? "失败"}';
+                lastError = '${target.name}: ${res.error ?? "失败"}';
                 return;
               }
             }
-            final res = await _client.sendFile(
-              target: target,
-              senderId: settings.deviceId,
-              senderName: settings.deviceName,
-              filePath: file.path,
-              fileName: fileName,
-              mimeType: mime,
-              clipKind: 'clipboard_file',
-            );
-            if (res.ok) {
-              okCount++;
-              sentAny = true;
-            } else {
-              failCount++;
-              lastError = '${target.name}: ${res.error ?? "失败"}';
+            if (hubReachable) {
+              final relayRes = await _client.sendRelayFile(
+                hub: settings.hubConfig,
+                targetId: target.id,
+                senderId: settings.deviceId,
+                senderName: settings.deviceName,
+                filePath: file.path,
+                fileName: fileName,
+                mimeType: mime,
+                clipKind: 'clipboard_file',
+              );
+              if (relayRes.ok) {
+                okCount++;
+                sentAny = true;
+              } else {
+                failCount++;
+                lastError = '${target.name}: ${relayRes.error ?? "Hub 中转失败"}';
+              }
+              return;
             }
+            failCount++;
+            lastError = '${target.name}: 离线';
           }),
         );
         if (sentAny) {
@@ -2194,13 +2609,35 @@ class AppController extends ChangeNotifier {
           okCount++;
           return;
         }
-        final res = await _client.sendClipboard(target: target, entry: entry);
-        if (res.ok) {
-          okCount++;
-        } else {
-          failCount++;
-          lastError = '${target.name}: ${res.error ?? "失败"}';
+        final hubReachable = isPeerReachableViaHub(target.id);
+        if (_shouldTryDirectFirst(target)) {
+          final res = await _client.sendClipboard(target: target, entry: entry);
+          if (res.ok) {
+            okCount++;
+            return;
+          }
+          if (!hubReachable) {
+            failCount++;
+            lastError = '${target.name}: ${res.error ?? "失败"}';
+            return;
+          }
         }
+        if (hubReachable) {
+          final relayRes = await _client.sendRelayClipboard(
+            hub: settings.hubConfig,
+            targetId: target.id,
+            entry: entry,
+          );
+          if (relayRes.ok) {
+            okCount++;
+          } else {
+            failCount++;
+            lastError = '${target.name}: ${relayRes.error ?? "Hub 中转失败"}';
+          }
+          return;
+        }
+        failCount++;
+        lastError = '${target.name}: 离线';
       }),
     );
     if (okCount > 0) {
@@ -2297,6 +2734,7 @@ class AppController extends ChangeNotifier {
       String? mediaUri =
           savedPath.startsWith('content://media/') ? savedPath : null;
 
+      final isTempScreenshot = clipKind == 'clipboard_image';
       if (allowClipReceive) {
         if (Platform.isAndroid && localCachePath != null) {
           // On Android, images go directly to Gallery + floating Share/Save/Delete banner.
@@ -2308,24 +2746,31 @@ class AppController extends ChangeNotifier {
               fileName: fileName,
               mimeType: effectiveMime,
               writeClipboard: false,
+              trackAsTemp: isTempScreenshot,
             );
             mediaUri = res.mediaUri;
           }
-          final subtitle = settings.deleteImageAfterShare
-              ? '临时 · 分享后自动删'
-              : (settings.maxTempImages > 0
-                  ? '临时 · 保留${settings.maxTempImages}张'
-                  : '已入相册');
+          final senderLabel =
+              senderName.isNotEmpty ? senderName : '对方设备';
+          final title = isTempScreenshot ? '电脑截图' : '$senderLabel 发来照片';
+          final subtitle = !isTempScreenshot
+              ? '已原图保存至相册/LinkDrop'
+              : (settings.deleteImageAfterShare
+                  ? '临时 · 分享后自动删'
+                  : (settings.maxTempImages > 0
+                      ? '临时 · 保留${settings.maxTempImages}张'
+                      : '已入相册'));
           unawaited(
             _nativeBridge.notifyImageEvent(
-              title: '电脑截图',
+              title: title,
               body: subtitle,
               imagePath: localCachePath,
               shareUri: mediaUri ??
                   (savedPath.startsWith('content://') ? savedPath : null),
               fileName: fileName,
               mimeType: effectiveMime,
-              deleteAfterShare: settings.deleteImageAfterShare,
+              deleteAfterShare:
+                  isTempScreenshot && settings.deleteImageAfterShare,
             ),
           );
           unawaited(_refreshTempImageCount());
@@ -2339,16 +2784,18 @@ class AppController extends ChangeNotifier {
           );
         }
       } else if (Platform.isAndroid && localCachePath != null) {
+        final senderLabel = senderName.isNotEmpty ? senderName : '对方设备';
         unawaited(
           _nativeBridge.notifyImageEvent(
-            title: '电脑图片',
+            title: isTempScreenshot ? '电脑图片' : '$senderLabel 发来照片',
             body: fileName,
             imagePath: localCachePath,
             shareUri: mediaUri ??
                 (savedPath.startsWith('content://') ? savedPath : null),
             fileName: fileName,
             mimeType: effectiveMime,
-            deleteAfterShare: settings.deleteImageAfterShare,
+            deleteAfterShare:
+                isTempScreenshot && settings.deleteImageAfterShare,
           ),
         );
         unawaited(_refreshTempImageCount());
@@ -2367,6 +2814,7 @@ class AppController extends ChangeNotifier {
           localImagePath: preview,
           fileName: fileName,
           savedPath: mediaUri ?? savedPath,
+          isKept: !isTempScreenshot,
         ),
       );
       return;

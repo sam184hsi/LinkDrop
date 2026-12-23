@@ -1,8 +1,10 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../models/device.dart';
 import '../services/storage_service.dart';
 import '../state/app_controller.dart';
 import 'theme/app_theme.dart';
@@ -221,6 +223,136 @@ class SettingsPage extends StatelessWidget {
                       ),
                     ],
                   ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 22),
+          const SectionHeading('中转 Hub（跨网 / 双手机互传）'),
+          GlassCard(
+            padding: const EdgeInsets.all(15),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    Container(
+                      width: 36,
+                      height: 36,
+                      decoration: BoxDecoration(
+                        color: controller.hubConnected
+                            ? c.onlineSoft
+                            : c.glassSubtleFill,
+                        borderRadius: BorderRadius.circular(11),
+                      ),
+                      child: Icon(
+                        Icons.hub_rounded,
+                        size: 19,
+                        color: controller.hubConnected
+                            ? c.online
+                            : c.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              LivePulseDot(
+                                active: controller.hubConnected,
+                                size: 6.5,
+                              ),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  s.hasHub ? s.hubConfig.name : '未配置中转 Hub',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14.5,
+                                    color: c.textPrimary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            s.hasHub
+                                ? (controller.hubConnected
+                                    ? '${s.hubHost}:${s.hubPort}'
+                                        '${controller.hubLatencyMs != null ? ' · ${controller.hubLatencyMs}ms' : ''}'
+                                        ' · ${controller.hubOnlinePeerCount} 台在线'
+                                    : (controller.hubError ??
+                                        '${s.hubHost}:${s.hubPort} · 连接中...'))
+                                : '直连不通时（如校园网隔离/5G/双 Clash 手机）自动经 Hub 中转并发现设备',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: controller.hubConnected
+                                  ? c.online
+                                  : c.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: GlassButton(
+                        label: s.hasHub ? '修改 Hub' : '配置 Hub',
+                        icon: Icons.settings_ethernet_rounded,
+                        compact: true,
+                        onTap: () => _editHubDialog(context),
+                      ),
+                    ),
+                    if (s.hasHub) ...[
+                      const SizedBox(width: 8),
+                      GlassButton(
+                        label: '复制链接',
+                        icon: Icons.copy_rounded,
+                        primary: false,
+                        compact: true,
+                        onTap: () async {
+                          await controller.copyTextToLocalClipboard(
+                            s.hubConfig.toHubUri(),
+                          );
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('已复制 Hub 链接，可直接粘贴到另一台设备'),
+                              ),
+                            );
+                          }
+                        },
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton(
+                        tooltip: '清除 Hub',
+                        icon: Icon(
+                          Icons.link_off_rounded,
+                          size: 20,
+                          color: c.danger,
+                        ),
+                        onPressed: () async {
+                          await controller.updateHubConfig(null);
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(content: Text('已断开并清除中转 Hub')),
+                            );
+                          }
+                        },
+                      ),
+                    ],
+                  ],
                 ),
               ],
             ),
@@ -537,6 +669,130 @@ class SettingsPage extends StatelessWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _editHubDialog(BuildContext context) async {
+    final current = controller.settings.hubConfig;
+    final uriCtrl = TextEditingController();
+    final nameCtrl = TextEditingController(
+      text: current.isConfigured ? current.name : 'LinkDrop Hub',
+    );
+    final hostCtrl = TextEditingController(text: current.host);
+    final portCtrl = TextEditingController(text: current.port.toString());
+    final tokenCtrl = TextEditingController(text: current.token);
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setState) => AlertDialog(
+          title: const Text('配置中转 Hub'),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: uriCtrl,
+                  decoration: InputDecoration(
+                    labelText: '一键粘贴链接 (linkdrop://hub?...)',
+                    suffixIcon: IconButton(
+                      icon: const Icon(Icons.paste_rounded, size: 19),
+                      tooltip: '粘贴并解析',
+                      onPressed: () async {
+                        final data =
+                            await Clipboard.getData(Clipboard.kTextPlain);
+                        final raw = data?.text?.trim() ?? '';
+                        uriCtrl.text = raw;
+                        final parsed = HubConfig.parseHubUri(raw);
+                        if (parsed != null) {
+                          setState(() {
+                            nameCtrl.text = parsed.name;
+                            hostCtrl.text = parsed.host;
+                            portCtrl.text = parsed.port.toString();
+                            tokenCtrl.text = parsed.token;
+                          });
+                        }
+                      },
+                    ),
+                  ),
+                  onChanged: (val) {
+                    final parsed = HubConfig.parseHubUri(val);
+                    if (parsed != null) {
+                      setState(() {
+                        nameCtrl.text = parsed.name;
+                        hostCtrl.text = parsed.host;
+                        portCtrl.text = parsed.port.toString();
+                        tokenCtrl.text = parsed.token;
+                      });
+                    }
+                  },
+                ),
+                const SizedBox(height: 12),
+                const Divider(),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: nameCtrl,
+                  decoration: const InputDecoration(labelText: 'Hub 名称'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: hostCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Hub 地址（如 Tailscale IP）',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: portCtrl,
+                  keyboardType: TextInputType.number,
+                  decoration: const InputDecoration(labelText: '端口'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: tokenCtrl,
+                  decoration: const InputDecoration(labelText: 'Hub 口令'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            GlassButton(
+              label: '保存并连接',
+              compact: true,
+              onTap: () async {
+                final host = hostCtrl.text.trim();
+                if (host.isEmpty) return;
+                final port = int.tryParse(portCtrl.text.trim()) ?? 53320;
+                final cfg = HubConfig(
+                  host: host,
+                  port: port,
+                  token: tokenCtrl.text.trim(),
+                  name: nameCtrl.text.trim().isEmpty
+                      ? host
+                      : nameCtrl.text.trim(),
+                );
+                if (ctx.mounted) Navigator.pop(ctx);
+                final res = await controller.updateHubConfig(cfg);
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        res.ok
+                            ? '中转 Hub 已连接（${res.latencyMs ?? 0}ms）'
+                            : '已保存 Hub，连接待重试：${res.error ?? "请确认 Tailscale 已开启"}',
+                      ),
+                    ),
+                  );
+                }
+              },
+            ),
+          ],
         ),
       ),
     );

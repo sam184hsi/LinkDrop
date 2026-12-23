@@ -986,5 +986,173 @@ void main() {
       expect(await txFile.exists(), isTrue);
       expect(ctrl.transfers.any((t) => t.id == 'tx-send-file'), isFalse);
     });
+
+    test('TailscaleDiscovery excludes Clash tun0 172.19.0.1 and prioritizes Tailscale > WLAN > cellular', () {
+      // Android running Clash Meta: tun0=172.19.0.1, rmnet_data1=10.218.114.21, wlan0=10.5.16.49
+      final androidClash = TailscaleDiscovery.sortAndFilterLocalIps([
+        (ifaceName: 'tun0', ip: '172.19.0.1'),
+        (ifaceName: 'rmnet_data1', ip: '10.218.114.21'),
+        (ifaceName: 'wlan0', ip: '10.5.16.49'),
+        (ifaceName: 'docker0', ip: '172.17.0.1'),
+        (ifaceName: 'Mihomo', ip: '198.18.0.1'),
+      ]);
+      expect(androidClash, ['10.5.16.49', '10.218.114.21']);
+
+      // Real Tailscale on tun0/tailscale0 must ALWAYS stay first!
+      final withTailscale = TailscaleDiscovery.sortAndFilterLocalIps([
+        (ifaceName: 'wlan0', ip: '192.168.1.50'),
+        (ifaceName: 'tun0', ip: '100.64.0.42'),
+        (ifaceName: 'tun1', ip: '172.19.0.1'),
+      ]);
+      expect(withTailscale, ['100.64.0.42', '192.168.1.50']);
+      expect(TailscaleDiscovery.isVirtualTunnelIp('172.19.0.1'), isTrue);
+      expect(TailscaleDiscovery.isVirtualTunnelIp('10.5.16.49'), isFalse);
+    });
+
+    test('HubConfig builds and parses linkdrop://hub URIs', () {
+      final uri = HubConfig.buildHubUri(
+        host: '100.64.0.10',
+        port: 53320,
+        token: 'HubSecretToken123456',
+        name: 'my-hub',
+      );
+      expect(uri, startsWith('linkdrop://hub?'));
+      final parsed = HubConfig.parseHubUri(uri);
+      expect(parsed, isNotNull);
+      expect(parsed!.host, '100.64.0.10');
+      expect(parsed.port, 53320);
+      expect(parsed.token, 'HubSecretToken123456');
+      expect(parsed.name, 'my-hub');
+      expect(HubConfig.parseHubUri('linkdrop://pair?host=1.2.3.4'), isNull);
+    });
+
+    test('Hub Auto-Relay discovers two phones and relays clipboard + file end-to-end', () async {
+      final dir = await Directory.systemTemp.createTemp('linkdrop_hub_e2e_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      const hubToken = 'hub-relay-strong-secret-2026';
+      final hubServer = LinkDropServer(
+        configProvider: () => LinkDropServerConfig(
+          deviceId: 'hub-vps',
+          deviceName: 'Test Hub',
+          platform: DevicePlatform.linux,
+          token: hubToken,
+          saveDirectory: dir.path,
+          port: 0,
+        ),
+        permissionLookup: (_) => const DevicePermissions(),
+      );
+      final port = await hubServer.start(bindAddress: '127.0.0.1', port: 0);
+      addTearDown(hubServer.stop);
+
+      final hubCfg = HubConfig(
+        host: '127.0.0.1',
+        port: port,
+        token: hubToken,
+        name: 'Test Hub',
+      );
+
+      final phoneASeesB = Completer<void>();
+      final phoneBSeesA = Completer<void>();
+      final phoneBGotClip = Completer<ClipboardEntry>();
+      final phoneBGotOffer = Completer<IncomingFileOffer>();
+
+      final phoneA = ReverseWsManager(
+        selfIdProvider: () => 'phone-a',
+        selfNameProvider: () => 'Xiaomi 14',
+        selfPlatformProvider: () => DevicePlatform.android,
+        onClipboard: (_, _) async {},
+        onFileOffer: (_, _) async {},
+        onImagePush: (_, _) async {},
+        onHubPeersChanged: (_, peers) {
+          if (peers.any((p) => p.id == 'phone-b') && !phoneASeesB.isCompleted) {
+            phoneASeesB.complete();
+          }
+        },
+      );
+      addTearDown(phoneA.dispose);
+
+      final phoneB = ReverseWsManager(
+        selfIdProvider: () => 'phone-b',
+        selfNameProvider: () => 'Xiaomi 10 Pro',
+        selfPlatformProvider: () => DevicePlatform.android,
+        onClipboard: (_, entry) async {
+          if (!phoneBGotClip.isCompleted) phoneBGotClip.complete(entry);
+        },
+        onFileOffer: (_, offer) async {
+          if (!phoneBGotOffer.isCompleted) phoneBGotOffer.complete(offer);
+        },
+        onImagePush: (_, _) async {},
+        onHubPeersChanged: (_, peers) {
+          if (peers.any((p) => p.id == 'phone-a') && !phoneBSeesA.isCompleted) {
+            phoneBSeesA.complete();
+          }
+        },
+      );
+      addTearDown(phoneB.dispose);
+
+      phoneA.syncPeers([hubCfg.toHubPeer()]);
+      phoneB.syncPeers([hubCfg.toHubPeer()]);
+
+      await Future.wait([
+        phoneASeesB.future.timeout(const Duration(seconds: 5)),
+        phoneBSeesA.future.timeout(const Duration(seconds: 5)),
+      ]);
+
+      final client = LinkDropClient();
+      final hubProbe = await client.probeHub(hubCfg);
+      expect(hubProbe.ok, isTrue);
+      expect(hubProbe.hubName, 'Test Hub');
+
+      // 1. Phone A -> Hub -> Phone B clipboard text relay
+      final clip = ClipboardEntry.create(
+        originDeviceId: 'phone-a',
+        originDeviceName: 'Xiaomi 14',
+        text: 'phone-to-phone via hub!',
+        isIncoming: false,
+      );
+      final clipRes = await client.sendRelayClipboard(
+        hub: hubCfg,
+        targetId: 'phone-b',
+        entry: clip,
+      );
+      expect(clipRes.ok, isTrue);
+      final rxClip = await phoneBGotClip.future.timeout(const Duration(seconds: 5));
+      expect(rxClip.text, 'phone-to-phone via hub!');
+      expect(rxClip.originDeviceId, 'phone-a');
+
+      // 2. Phone A -> Hub -> Phone B photo/file relay (byte-exact motion photo bytes)
+      final srcPhoto = File(p.join(dir.path, 'MVIMG_2026.jpg'));
+      final payloadBytes = List<int>.generate(16384, (i) => (i * 31 + 7) & 0xff);
+      await srcPhoto.writeAsBytes(payloadBytes);
+
+      final uploadRes = await client.sendRelayFile(
+        hub: hubCfg,
+        targetId: 'phone-b',
+        senderId: 'phone-a',
+        senderName: 'Xiaomi 14',
+        filePath: srcPhoto.path,
+        fileName: 'MVIMG_2026.jpg',
+        mimeType: 'image/jpeg',
+        clipKind: 'file',
+      );
+      expect(uploadRes.ok, isTrue);
+
+      final rxOffer = await phoneBGotOffer.future.timeout(const Duration(seconds: 5));
+      expect(rxOffer.fileName, 'MVIMG_2026.jpg');
+      expect(rxOffer.senderHost, '127.0.0.1');
+      expect(rxOffer.senderPort, port);
+
+      final dstPhoto = File(p.join(dir.path, 'downloaded_MVIMG_2026.jpg'));
+      final dlRes = await client.downloadFileOffer(
+        offer: rxOffer,
+        destPath: dstPhoto.path,
+      );
+      expect(dlRes.ok, isTrue);
+      expect(dlRes.bytesReceived, payloadBytes.length);
+      expect(await dstPhoto.readAsBytes(), payloadBytes);
+    });
   });
 }

@@ -373,6 +373,181 @@ class LinkDropClient {
       client.close(force: true);
     }
   }
+
+  /// Verifies Hub reachability and token authentication via `/api/v1/hub/peers`.
+  Future<({bool ok, int? latencyMs, String? hubName, String? error})> probeHub(
+    HubConfig hub,
+  ) async {
+    if (!hub.isConfigured) {
+      return (ok: false, latencyMs: null, hubName: null, error: '未配置 Hub 地址');
+    }
+    final client = _createClient();
+    final sw = Stopwatch()..start();
+    try {
+      final uri = hub.baseUri.resolve('/api/v1/hub/peers');
+      final req = await client.getUrl(uri).timeout(_timeout);
+      if (hub.token.isNotEmpty) {
+        req.headers.set('X-LinkDrop-Token', hub.token);
+      }
+      final resp = await req.close().timeout(_timeout);
+      final body = await resp.transform(utf8.decoder).join().timeout(_timeout);
+      sw.stop();
+      if (resp.statusCode == 200) {
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        return (
+          ok: true,
+          latencyMs: sw.elapsedMilliseconds,
+          hubName: decoded['hubName'] as String?,
+          error: null,
+        );
+      }
+      String err = 'HTTP ${resp.statusCode}';
+      try {
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        if (decoded['error'] != null) err = decoded['error'].toString();
+      } catch (_) {}
+      return (
+        ok: false,
+        latencyMs: null,
+        hubName: null,
+        error: resp.statusCode == 401 ? 'Hub 口令不正确 ($err)' : err,
+      );
+    } catch (e) {
+      return (ok: false, latencyMs: null, hubName: null, error: e.toString());
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Relays a clipboard entry to [targetId] through the configured Hub.
+  Future<({bool ok, String? error})> sendRelayClipboard({
+    required HubConfig hub,
+    required String targetId,
+    required ClipboardEntry entry,
+  }) async {
+    final client = _createClient();
+    try {
+      final uri = hub.baseUri.resolve('/api/v1/relay/clipboard');
+      final req = await client.postUrl(uri).timeout(_timeout);
+      req.headers.contentType = ContentType.json;
+      if (hub.token.isNotEmpty) {
+        req.headers.set('X-LinkDrop-Token', hub.token);
+      }
+      req.headers.set('X-LinkDrop-Target-Id', targetId);
+      final payload = {...entry.toJson(), 'targetDeviceId': targetId};
+      final bytes = utf8.encode(jsonEncode(payload));
+      req.contentLength = bytes.length;
+      req.add(bytes);
+      final resp = await req.close().timeout(_timeout);
+      final body = await resp.transform(utf8.decoder).join().timeout(_timeout);
+      if (resp.statusCode == 200) {
+        return (ok: true, error: null);
+      }
+      String err = 'HTTP ${resp.statusCode}';
+      try {
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        if (decoded['error'] != null) err = decoded['error'].toString();
+      } catch (_) {}
+      return (ok: false, error: err);
+    } catch (e) {
+      return (ok: false, error: e.toString());
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Streams a file/photo to the configured Hub for immediate push to [targetId].
+  Future<FileUploadResult> sendRelayFile({
+    required HubConfig hub,
+    required String targetId,
+    required String senderId,
+    required String senderName,
+    required String filePath,
+    required String fileName,
+    String mimeType = 'application/octet-stream',
+    String clipKind = 'file',
+    void Function(int sentBytes, int totalBytes)? onProgress,
+  }) async {
+    final file = File(filePath);
+    if (!await file.exists()) {
+      return FileUploadResult(
+        ok: false,
+        fileName: fileName,
+        error: 'Local file does not exist: $filePath',
+      );
+    }
+
+    final totalBytes = await file.length();
+    final client = _createClient(connectionTimeout: const Duration(seconds: 10));
+    try {
+      final uri = hub.baseUri.resolve('/api/v1/relay/upload');
+      final req = await client.postUrl(uri);
+      req.headers.contentType = ContentType.binary;
+      req.contentLength = totalBytes;
+      if (hub.token.isNotEmpty) {
+        req.headers.set('X-LinkDrop-Token', hub.token);
+      }
+      req.headers.set('X-LinkDrop-Target-Id', targetId);
+      req.headers.set('X-LinkDrop-Sender-Id', senderId);
+      req.headers.set(
+        'X-LinkDrop-Sender-Name',
+        Uri.encodeComponent(senderName),
+      );
+      req.headers.set('X-LinkDrop-File-Name', Uri.encodeComponent(fileName));
+      req.headers.set('X-LinkDrop-File-Size', totalBytes.toString());
+      req.headers.set('X-LinkDrop-Mime-Type', mimeType);
+      req.headers.set('X-LinkDrop-Clip-Kind', clipKind);
+
+      var sentBytes = 0;
+      var lastNotifyMs = 0;
+      onProgress?.call(0, totalBytes);
+
+      await for (final chunk in file.openRead()) {
+        req.add(chunk);
+        sentBytes += chunk.length;
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (nowMs - lastNotifyMs >= 100) {
+          lastNotifyMs = nowMs;
+          onProgress?.call(sentBytes, totalBytes);
+        }
+      }
+      await req.flush();
+      final resp = await req.close();
+      final body = await resp.transform(utf8.decoder).join();
+
+      if (resp.statusCode == 200) {
+        onProgress?.call(totalBytes, totalBytes);
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        return FileUploadResult(
+          ok: true,
+          fileName: decoded['fileName'] as String? ?? fileName,
+          savedPath: '已通过 Hub 中转发送',
+          bytesSent: sentBytes,
+        );
+      }
+      String errMsg = 'HTTP ${resp.statusCode}';
+      try {
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        if (decoded['error'] != null) {
+          errMsg = '${resp.statusCode}: ${decoded['error']}';
+        }
+      } catch (_) {}
+      return FileUploadResult(
+        ok: false,
+        fileName: fileName,
+        bytesSent: sentBytes,
+        error: errMsg,
+      );
+    } catch (e) {
+      return FileUploadResult(
+        ok: false,
+        fileName: fileName,
+        error: e.toString(),
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
 }
 
 class _ClientDigestSink implements Sink<Digest> {

@@ -360,6 +360,7 @@ class MainActivity : FlutterActivity() {
                     val fileName = call.argument<String>("fileName") ?: "screenshot_${System.currentTimeMillis()}.png"
                     val mimeType = call.argument<String>("mimeType") ?: "image/png"
                     val writeClipboard = call.argument<Boolean>("writeClipboard") ?: true
+                    val trackAsTemp = call.argument<Boolean>("trackAsTemp") ?: true
                     if (sourcePath.isEmpty()) {
                         result.success(mapOf("ok" to false, "savedToGallery" to false))
                         return@setMethodCallHandler
@@ -374,7 +375,7 @@ class MainActivity : FlutterActivity() {
                                 return@execute
                             }
                             val mediaUri = saveImageToMediaStore(src, fileName, mimeType)
-                            if (mediaUri != null) {
+                            if (mediaUri != null && trackAsTemp) {
                                 TempImageManager.recordAndEnforceLimit(
                                     this,
                                     mediaUri.toString(),

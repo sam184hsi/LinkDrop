@@ -117,9 +117,11 @@ class NativeBridge {
     required String deviceId,
     required String deviceName,
     required List<PeerDevice> devices,
+    HubConfig? hub,
   }) async {
     if (!Platform.isAndroid) return;
     try {
+      final hasHub = hub != null && hub.isConfigured;
       final targets = devices
           .where((d) => d.permissions.sendClipboard)
           .map(
@@ -129,6 +131,10 @@ class NativeBridge {
               'host': d.host,
               'port': d.port,
               'token': d.token,
+              'preferHub': hasHub && !d.isDirectOnline && d.isHubReachable,
+              if (hasHub) 'hubHost': hub.host.trim(),
+              if (hasHub) 'hubPort': hub.port,
+              if (hasHub) 'hubToken': hub.token.trim(),
             },
           )
           .toList();
@@ -463,6 +469,7 @@ class NativeBridge {
     required String fileName,
     String mimeType = 'image/png',
     bool writeClipboard = true,
+    bool trackAsTemp = true,
   }) async {
     if (!Platform.isAndroid) {
       return (ok: false, mediaUri: null, savedToGallery: false);
@@ -475,6 +482,7 @@ class NativeBridge {
           'fileName': fileName,
           'mimeType': mimeType,
           'writeClipboard': writeClipboard,
+          'trackAsTemp': trackAsTemp,
         },
       );
       if (res == null) {

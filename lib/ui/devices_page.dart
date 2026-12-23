@@ -56,6 +56,10 @@ class DevicesPage extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(18, 6, 18, 112),
         children: [
           _LocalDeviceHeader(controller: controller),
+          if (controller.settings.hasHub) ...[
+            const SizedBox(height: 12),
+            _HubStatusStrip(controller: controller),
+          ],
           const SizedBox(height: 22),
           SectionHeading(
             '已配对设备',
@@ -227,7 +231,7 @@ class DevicesPage extends StatelessWidget {
                       TextField(
                         controller: pairCtrl,
                         decoration: InputDecoration(
-                          labelText: '粘贴配对链接 (linkdrop://pair?...)',
+                          labelText: '粘贴配对链接 (pair:// 或 hub://)',
                           suffixIcon: IconButton(
                             icon: const Icon(Icons.paste_rounded, size: 19),
                             tooltip: '粘贴并解析',
@@ -237,6 +241,24 @@ class DevicesPage extends StatelessWidget {
                               );
                               final raw = data?.text?.trim() ?? '';
                               pairCtrl.text = raw;
+                              final hub = HubConfig.parseHubUri(raw);
+                              if (hub != null) {
+                                final res =
+                                    await controller.updateHubConfig(hub);
+                                if (ctx.mounted) Navigator.pop(ctx);
+                                if (context.mounted) {
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        res.ok
+                                            ? '已连接中转 Hub：${hub.name}（${res.latencyMs ?? 0}ms）'
+                                            : '已保存 Hub，连接中：${res.error ?? "请确认 Tailscale 已开启"}',
+                                      ),
+                                    ),
+                                  );
+                                }
+                                return;
+                              }
                               final parsed = PeerDevice.parsePairingUri(raw);
                               if (parsed != null) {
                                 setState(() {
@@ -250,7 +272,24 @@ class DevicesPage extends StatelessWidget {
                             },
                           ),
                         ),
-                        onChanged: (val) {
+                        onChanged: (val) async {
+                          final hub = HubConfig.parseHubUri(val);
+                          if (hub != null) {
+                            final res = await controller.updateHubConfig(hub);
+                            if (ctx.mounted) Navigator.pop(ctx);
+                            if (context.mounted) {
+                              ScaffoldMessenger.of(context).showSnackBar(
+                                SnackBar(
+                                  content: Text(
+                                    res.ok
+                                        ? '已连接中转 Hub：${hub.name}（${res.latencyMs ?? 0}ms）'
+                                        : '已保存 Hub，连接中：${res.error ?? "请确认 Tailscale 已开启"}',
+                                  ),
+                                ),
+                              );
+                            }
+                            return;
+                          }
                           final parsed = PeerDevice.parsePairingUri(val);
                           if (parsed != null) {
                             setState(() {
@@ -539,6 +578,96 @@ class _LocalDeviceHeader extends StatelessWidget {
   }
 }
 
+class _HubStatusStrip extends StatelessWidget {
+  const _HubStatusStrip({required this.controller});
+
+  final AppController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final hub = controller.settings.hubConfig;
+    final ok = controller.hubConnected;
+    final sub = ok
+        ? '${hub.host}:${hub.port}'
+            '${controller.hubLatencyMs != null ? ' · ${controller.hubLatencyMs}ms' : ''}'
+            ' · ${controller.hubOnlinePeerCount} 台在线'
+        : (controller.hubError ?? '正在连接中转 Hub...');
+
+    return GlassCard(
+      radius: 16,
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 11),
+      child: Row(
+        children: [
+          Container(
+            width: 34,
+            height: 34,
+            decoration: BoxDecoration(
+              color: ok ? c.accentSoft : c.glassSubtleFill,
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Icon(
+              Icons.hub_rounded,
+              size: 18,
+              color: ok ? c.accent : c.textSecondary,
+            ),
+          ),
+          const SizedBox(width: 11),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Row(
+                  children: [
+                    LivePulseDot(active: ok, size: 6.5),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        '中转 Hub · ${hub.name}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  sub,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontFamily: 'monospace',
+                    color: ok ? c.online : c.textSecondary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          IconButton(
+            visualDensity: VisualDensity.compact,
+            tooltip: '复制 Hub 链接',
+            icon: Icon(Icons.copy_rounded, size: 17, color: c.textSecondary),
+            onPressed: () async {
+              await controller.copyTextToLocalClipboard(hub.toHubUri());
+              if (context.mounted) {
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('已复制 Hub 中转链接，可在其他设备粘贴')),
+                );
+              }
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _DeviceCard extends StatelessWidget {
   const _DeviceCard({
     required this.device,
@@ -597,8 +726,13 @@ class _DeviceCard extends StatelessWidget {
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
-                            '${device.host}:${device.port}'
-                            '${device.isOnline ? ' · ${device.latencyMs ?? 0}ms' : ' · 离线'}',
+                            device.isDirectOnline
+                                ? '${device.host}:${device.port} · ${device.latencyMs ?? 0}ms'
+                                : (device.isHubReachable
+                                    ? '通过 Hub 中转 · 在线'
+                                    : (device.isOnline
+                                        ? '${device.host.isNotEmpty ? "${device.host}:${device.port}" : "反向通道"} · 在线'
+                                        : '${device.host.isNotEmpty ? "${device.host}:${device.port}" : "Hub 设备"} · 离线')),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -666,7 +800,10 @@ class _DeviceCard extends StatelessWidget {
           const SizedBox(height: 9),
           Row(
             children: [
-              if (device.isTailscale) ...[
+              if (device.isHubReachable) ...[
+                const QuietBadge(text: 'Hub 中转', accent: true),
+                const SizedBox(width: 6),
+              ] else if (device.isTailscale) ...[
                 const QuietBadge(text: 'Tailscale', accent: true),
                 const SizedBox(width: 6),
               ],

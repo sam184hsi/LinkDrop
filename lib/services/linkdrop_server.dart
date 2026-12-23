@@ -14,6 +14,7 @@ import '../models/clipboard_item.dart';
 import '../models/device.dart';
 import '../models/transfer_record.dart';
 import 'console_security.dart';
+import 'tailscale_discovery.dart';
 
 typedef FilePersistHook = Future<String?> Function({
   required String tempFilePath,
@@ -93,7 +94,47 @@ class _OutgoingOfferEntry {
   final int createdAtMs;
 }
 
+class _PeerWsMeta {
+  const _PeerWsMeta({
+    required this.id,
+    required this.name,
+    required this.platform,
+    required this.connectedAtMs,
+  });
+
+  final String id;
+  final String name;
+  final DevicePlatform platform;
+  final int connectedAtMs;
+
+  Map<String, dynamic> toJson() => {
+        'id': id,
+        'name': name,
+        'platform': platform.name,
+        'online': true,
+      };
+}
+
+class _RelayFileEntry {
+  const _RelayFileEntry({
+    required this.filePath,
+    required this.fileName,
+    required this.mimeType,
+    required this.fileSize,
+    required this.createdAtMs,
+  });
+
+  final String filePath;
+  final String fileName;
+  final String mimeType;
+  final int fileSize;
+  final int createdAtMs;
+}
+
 class LinkDropServer {
+  static const int defaultMaxRelayFileBytes = 512 * 1024 * 1024; // 512 MB
+  static const int _relayTtlMs = 15 * 60 * 1000; // 15 minutes
+
   LinkDropServer({
     required this.configProvider,
     required this.permissionLookup,
@@ -105,6 +146,7 @@ class LinkDropServer {
     this.onPeerPaired,
     this.onPeerWsConnectionChanged,
     this.filePersistHook,
+    this.maxRelayFileBytes = defaultMaxRelayFileBytes,
   });
 
   final LinkDropServerConfig Function() configProvider;
@@ -117,17 +159,57 @@ class LinkDropServer {
   final FutureOr<void> Function(PeerDevice peer)? onPeerPaired;
   final void Function(String peerId, bool connected)? onPeerWsConnectionChanged;
   final FilePersistHook? filePersistHook;
+  final int maxRelayFileBytes;
 
   HttpServer? _httpServer;
   final Set<WebSocketChannel> _wsClients = {};
   final Map<String, WebSocketChannel> _peerWsClients = {};
+  final Map<String, _PeerWsMeta> _peerWsMeta = {};
   final Map<String, _OutgoingOfferEntry> _outgoingOffers = {};
+  final Map<String, _RelayFileEntry> _relayFiles = {};
+  final Map<String, Timer> _relayDeleteTimers = {};
 
   bool get isRunning => _httpServer != null;
   int? get boundPort => _httpServer?.port;
   bool isPeerConnectedViaWs(String peerId) =>
       peerId.isNotEmpty && _peerWsClients.containsKey(peerId);
   Set<String> get connectedWsPeerIds => Set.unmodifiable(_peerWsClients.keys);
+
+  List<Map<String, dynamic>> get connectedWsPeersSnapshot =>
+      _peerWsMeta.values.map((m) => m.toJson()).toList();
+
+  void _broadcastHubPeers() {
+    broadcastEvent({
+      'type': 'hub_peers',
+      'peers': connectedWsPeersSnapshot,
+    });
+  }
+
+  void _purgeExpiredRelayFiles() {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    final expiredIds = _relayFiles.entries
+        .where((e) => now - e.value.createdAtMs > _relayTtlMs)
+        .map((e) => e.key)
+        .toList();
+    for (final id in expiredIds) {
+      _removeRelayFile(id);
+    }
+  }
+
+  void _removeRelayFile(String id) {
+    _relayDeleteTimers.remove(id)?.cancel();
+    final entry = _relayFiles.remove(id);
+    if (entry != null) {
+      unawaited(
+        File(entry.filePath).delete().catchError((_) => File(entry.filePath)),
+      );
+    }
+  }
+
+  void _scheduleRelayCleanup(String id, {Duration delay = const Duration(seconds: 90)}) {
+    _relayDeleteTimers.remove(id)?.cancel();
+    _relayDeleteTimers[id] = Timer(delay, () => _removeRelayFile(id));
+  }
 
   /// Sends a JSON event down an active reverse WebSocket tunnel initiated by [peerId].
   /// Returns true if queued on an active session, false if no WS tunnel exists.
@@ -140,7 +222,9 @@ class LinkDropServer {
     } catch (_) {
       if (_peerWsClients[peerId] == channel) {
         _peerWsClients.remove(peerId);
+        _peerWsMeta.remove(peerId);
         onPeerWsConnectionChanged?.call(peerId, false);
+        _broadcastHubPeers();
       }
       _wsClients.remove(channel);
       return false;
@@ -204,10 +288,14 @@ class LinkDropServer {
   Handler buildHandler() {
     final router = Router()
       ..get('/api/v1/info', _handleInfo)
+      ..get('/api/v1/hub/peers', _handleHubPeers)
       ..post('/api/v1/pair', _handlePair)
       ..post('/api/v1/files/upload', _handleFileUpload)
       ..post('/api/v1/files/offer', _handleFileOfferReceive)
       ..get('/api/v1/files/offer/<offerId>', _handleFileOfferDownload)
+      ..post('/api/v1/relay/clipboard', _handleRelayClipboard)
+      ..post('/api/v1/relay/upload', _handleRelayUpload)
+      ..get('/api/v1/relay/download/<offerId>', _handleFileOfferDownload)
       ..post('/api/v1/clipboard', _handleClipboard)
       ..get('/api/v1/ws', _handleWebSocket);
 
@@ -248,6 +336,10 @@ class LinkDropServer {
     }
     _wsClients.clear();
     _peerWsClients.clear();
+    _peerWsMeta.clear();
+    for (final id in _relayFiles.keys.toList()) {
+      _removeRelayFile(id);
+    }
     await _httpServer?.close(force: true);
     _httpServer = null;
   }
@@ -309,7 +401,13 @@ class LinkDropServer {
       return _jsonResponse(400, {'ok': false, 'error': 'Invalid JSON body'});
     }
 
-    final host = (data['host'] as String?)?.trim() ?? '';
+    var host = (data['host'] as String?)?.trim() ?? '';
+    final remoteHost = _remoteHost(request);
+    if ((host.isEmpty || TailscaleDiscovery.isVirtualTunnelIp(host)) &&
+        remoteHost.isNotEmpty &&
+        !TailscaleDiscovery.isVirtualTunnelIp(remoteHost)) {
+      host = remoteHost;
+    }
     if (host.isEmpty) {
       return _jsonResponse(400, {'ok': false, 'error': 'Missing host'});
     }
@@ -346,14 +444,222 @@ class LinkDropServer {
       'deviceId': cfg.deviceId,
       'deviceName': cfg.deviceName,
       'platform': cfg.platform.name,
-      'version': '1.4.0',
+      'version': '1.5.0',
       'port': boundPort ?? cfg.port,
       'requiresToken': cfg.token.isNotEmpty,
       'acceptingFiles': cfg.globalAcceptFiles,
       'acceptingClipboard': cfg.globalAcceptClipboard,
       'supportsFileOffer': true,
+      'supportsRelay': true,
+      'isHub': true,
       'imageReceiveMuted': cfg.isImageReceiveMuted,
       'imageMuteUntilMs': cfg.imageMuteUntilMs,
+    });
+  }
+
+  Future<Response> _handleHubPeers(Request request) async {
+    if (!_isAuthorized(request)) {
+      return _jsonResponse(401, {'ok': false, 'error': 'Invalid token'});
+    }
+    final cfg = configProvider();
+    return _jsonResponse(200, {
+      'ok': true,
+      'hubId': cfg.deviceId,
+      'hubName': cfg.deviceName,
+      'peers': connectedWsPeersSnapshot,
+    });
+  }
+
+  Future<Response> _handleRelayClipboard(Request request) async {
+    if (!_isAuthorized(request)) {
+      return _jsonResponse(401, {'ok': false, 'error': 'Invalid token'});
+    }
+    final bodyStr = await request.readAsString();
+    Map<String, dynamic> data;
+    try {
+      data = jsonDecode(bodyStr) as Map<String, dynamic>;
+    } catch (_) {
+      return _jsonResponse(400, {'ok': false, 'error': 'Invalid JSON body'});
+    }
+
+    final targetId = (request.headers['x-linkdrop-target-id'] ??
+            data['targetDeviceId'] as String? ??
+            '')
+        .trim();
+    if (targetId.isEmpty) {
+      return _jsonResponse(400, {'ok': false, 'error': 'Missing targetDeviceId'});
+    }
+
+    final originId = (data['originDeviceId'] as String?)?.trim() ?? '';
+    final payload = Map<String, dynamic>.from(data)..remove('targetDeviceId');
+    final event = {'type': 'clipboard', 'payload': payload};
+
+    if (targetId == '*') {
+      var delivered = 0;
+      for (final peerId in _peerWsClients.keys.toList()) {
+        if (peerId == originId) continue;
+        if (sendWsEventToPeer(peerId, event)) {
+          delivered++;
+        }
+      }
+      return _jsonResponse(200, {'ok': true, 'deliveredCount': delivered});
+    }
+
+    if (targetId == originId) {
+      return _jsonResponse(200, {'ok': true, 'ignored': 'self-target'});
+    }
+    if (!sendWsEventToPeer(targetId, event)) {
+      return _jsonResponse(
+        404,
+        {'ok': false, 'error': '目标设备当前未连接到中转 Hub'},
+      );
+    }
+    return _jsonResponse(200, {
+      'ok': true,
+      'delivered': true,
+      'targetId': targetId,
+    });
+  }
+
+  Future<Response> _handleRelayUpload(Request request) async {
+    if (!_isAuthorized(request)) {
+      return _jsonResponse(401, {'ok': false, 'error': 'Invalid token'});
+    }
+    _purgeExpiredRelayFiles();
+
+    final targetId = request.headers['x-linkdrop-target-id']?.trim() ?? '';
+    if (targetId.isEmpty) {
+      return _jsonResponse(400, {'ok': false, 'error': 'Missing targetDeviceId'});
+    }
+    if (!isPeerConnectedViaWs(targetId)) {
+      try {
+        await request.read().drain<void>();
+      } catch (_) {}
+      return _jsonResponse(
+        404,
+        {'ok': false, 'error': '目标设备当前未连接到中转 Hub'},
+      );
+    }
+
+    final declaredSize =
+        int.tryParse(request.headers['x-linkdrop-file-size'] ?? '') ??
+            int.tryParse(request.headers['content-length'] ?? '') ??
+            0;
+    if (declaredSize > maxRelayFileBytes) {
+      try {
+        await request.read().drain<void>();
+      } catch (_) {}
+      return _jsonResponse(413, {
+        'ok': false,
+        'error':
+            '文件超过中转上限 (${(maxRelayFileBytes / (1024 * 1024)).round()} MB)',
+      });
+    }
+
+    final senderId = request.headers['x-linkdrop-sender-id']?.trim() ?? '';
+    final rawSenderName =
+        request.headers['x-linkdrop-sender-name']?.trim() ?? 'Peer';
+    final senderName = () {
+      try {
+        return Uri.decodeComponent(rawSenderName);
+      } catch (_) {
+        return rawSenderName;
+      }
+    }();
+    final fileName =
+        sanitizeFileName(request.headers['x-linkdrop-file-name'] ?? 'file.bin');
+    final mimeType =
+        request.headers['x-linkdrop-mime-type'] ?? 'application/octet-stream';
+    final clipKind =
+        (request.headers['x-linkdrop-clip-kind']?.trim().toLowerCase()) ??
+            'file';
+
+    final relayId =
+        'relay-${DateTime.now().microsecondsSinceEpoch}-${LinkDropSecurity.generateSecureToken(length: 8)}';
+    final relayDir =
+        Directory(p.join(Directory.systemTemp.path, 'linkdrop_relay_spool'));
+    await relayDir.create(recursive: true);
+    final spoolFile = File(p.join(relayDir.path, '$relayId.bin'));
+
+    final sink = spoolFile.openWrite();
+    var sinkClosed = false;
+    var bytesReceived = 0;
+    try {
+      await for (final chunk in request.read()) {
+        bytesReceived += chunk.length;
+        if (bytesReceived > maxRelayFileBytes) {
+          await sink.close();
+          sinkClosed = true;
+          if (await spoolFile.exists()) await spoolFile.delete();
+          return _jsonResponse(413, {
+            'ok': false,
+            'error':
+                '文件超过中转上限 (${(maxRelayFileBytes / (1024 * 1024)).round()} MB)',
+          });
+        }
+        sink.add(chunk);
+      }
+      await sink.flush();
+      await sink.close();
+      sinkClosed = true;
+    } catch (e) {
+      if (!sinkClosed) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
+      try {
+        if (await spoolFile.exists()) await spoolFile.delete();
+      } catch (_) {}
+      return _jsonResponse(500, {'ok': false, 'error': e.toString()});
+    }
+
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    _relayFiles[relayId] = _RelayFileEntry(
+      filePath: spoolFile.path,
+      fileName: fileName,
+      mimeType: mimeType,
+      fileSize: bytesReceived,
+      createdAtMs: nowMs,
+    );
+    _scheduleRelayCleanup(
+      relayId,
+      delay: const Duration(milliseconds: _relayTtlMs),
+    );
+
+    final offer = IncomingFileOffer(
+      offerId: relayId,
+      senderId: senderId,
+      senderName: senderName,
+      senderHost: '',
+      senderPort: 0,
+      senderToken: '',
+      fileName: fileName,
+      fileSize: bytesReceived,
+      mimeType: mimeType,
+      clipKind: clipKind,
+      timestampMs: nowMs,
+    );
+    final eventType =
+        clipKind == 'clipboard_image' ? 'image_push' : 'file_offer';
+    final delivered = sendWsEventToPeer(targetId, {
+      'type': eventType,
+      'payload': offer.toJson(),
+    });
+    if (!delivered) {
+      _removeRelayFile(relayId);
+      return _jsonResponse(
+        404,
+        {'ok': false, 'error': '目标设备已断开中转 Hub'},
+      );
+    }
+
+    return _jsonResponse(200, {
+      'ok': true,
+      'relayId': relayId,
+      'fileName': fileName,
+      'bytesReceived': bytesReceived,
+      'delivered': true,
     });
   }
 
@@ -398,22 +704,53 @@ class LinkDropServer {
     if (!_isAuthorized(request)) {
       return _jsonResponse(401, {'ok': false, 'error': 'Invalid token'});
     }
+    _purgeExpiredRelayFiles();
     final entry = _outgoingOffers[offerId];
-    if (entry == null) {
-      return _jsonResponse(404, {'ok': false, 'error': 'Offer expired or not found'});
+    if (entry != null) {
+      final file = File(entry.filePath);
+      if (!await file.exists()) {
+        _outgoingOffers.remove(offerId);
+        return _jsonResponse(
+          404,
+          {'ok': false, 'error': 'Source file no longer exists'},
+        );
+      }
+      final length = await file.length();
+      return Response.ok(
+        file.openRead(),
+        headers: {
+          'content-type': entry.mimeType,
+          'content-length': length.toString(),
+          'x-linkdrop-file-name': Uri.encodeComponent(entry.fileName),
+        },
+      );
     }
-    final file = File(entry.filePath);
+
+    final relay = _relayFiles[offerId];
+    if (relay == null) {
+      return _jsonResponse(
+        404,
+        {'ok': false, 'error': 'Offer expired or not found'},
+      );
+    }
+    final file = File(relay.filePath);
     if (!await file.exists()) {
-      _outgoingOffers.remove(offerId);
-      return _jsonResponse(404, {'ok': false, 'error': 'Source file no longer exists'});
+      _removeRelayFile(offerId);
+      return _jsonResponse(
+        404,
+        {'ok': false, 'error': 'Relay file no longer exists'},
+      );
     }
     final length = await file.length();
+    // Keep spooled file briefly (90s) after download begins so a single retry
+    // succeeds, then automatically reclaim disk space.
+    _scheduleRelayCleanup(offerId, delay: const Duration(seconds: 90));
     return Response.ok(
       file.openRead(),
       headers: {
-        'content-type': entry.mimeType,
+        'content-type': relay.mimeType,
         'content-length': length.toString(),
-        'x-linkdrop-file-name': Uri.encodeComponent(entry.fileName),
+        'x-linkdrop-file-name': Uri.encodeComponent(relay.fileName),
       },
     );
   }
@@ -643,12 +980,34 @@ class LinkDropServer {
             request.url.queryParameters['deviceId'] ??
             '')
         .trim();
+    final rawPeerName = (request.headers['x-linkdrop-sender-name'] ??
+            request.url.queryParameters['deviceName'] ??
+            '')
+        .trim();
+    final peerName = () {
+      if (rawPeerName.isEmpty) return peerId;
+      try {
+        return Uri.decodeComponent(rawPeerName);
+      } catch (_) {
+        return rawPeerName;
+      }
+    }();
+    final peerPlatform = DevicePlatform.fromString(
+      request.headers['x-linkdrop-platform'] ??
+          request.url.queryParameters['platform'],
+    );
     final cfg = configProvider();
     final handler = webSocketHandler((WebSocketChannel channel, String? _) {
       _wsClients.add(channel);
       if (peerId.isNotEmpty && peerId != cfg.deviceId) {
         final prev = _peerWsClients[peerId];
         _peerWsClients[peerId] = channel;
+        _peerWsMeta[peerId] = _PeerWsMeta(
+          id: peerId,
+          name: peerName.isNotEmpty ? peerName : peerId,
+          platform: peerPlatform,
+          connectedAtMs: DateTime.now().millisecondsSinceEpoch,
+        );
         if (prev != null && prev != channel) {
           _wsClients.remove(prev);
           try {
@@ -663,15 +1022,19 @@ class LinkDropServer {
             'type': 'hello',
             'deviceId': cfg.deviceId,
             'deviceName': cfg.deviceName,
+            'isHub': true,
           }),
         );
       } catch (_) {}
+      _broadcastHubPeers();
 
       void cleanup() {
         _wsClients.remove(channel);
         if (peerId.isNotEmpty && _peerWsClients[peerId] == channel) {
           _peerWsClients.remove(peerId);
+          _peerWsMeta.remove(peerId);
           onPeerWsConnectionChanged?.call(peerId, false);
+          _broadcastHubPeers();
         }
       }
 
