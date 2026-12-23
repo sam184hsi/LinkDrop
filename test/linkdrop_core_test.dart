@@ -4,6 +4,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:linkdrop/models/clipboard_item.dart';
 import 'package:linkdrop/models/device.dart';
+import 'package:linkdrop/models/transfer_record.dart';
 import 'package:linkdrop/services/linkdrop_client.dart';
 import 'package:linkdrop/services/linkdrop_server.dart';
 import 'package:linkdrop/services/rich_clipboard_service.dart';
@@ -104,7 +105,9 @@ void main() {
     final receivedClipboards = <ClipboardEntry>[];
     final pairedPeers = <PeerDevice>[];
     final completedFiles = <Map<String, Object?>>[];
+    final receivedOffers = <IncomingFileOffer>[];
     var permissionsBySender = <String, DevicePermissions>{};
+    var imageMuteUntilMs = 0;
 
     setUp(() async {
       tempRoot = await Directory.systemTemp.createTemp('linkdrop_test_');
@@ -112,6 +115,8 @@ void main() {
       receivedClipboards.clear();
       pairedPeers.clear();
       completedFiles.clear();
+      receivedOffers.clear();
+      imageMuteUntilMs = 0;
       permissionsBySender = {
         'sender-ok': const DevicePermissions(
           allowReceiveFiles: true,
@@ -131,9 +136,13 @@ void main() {
           token: 'top-secret-token',
           saveDirectory: saveDir.path,
           port: 0,
+          imageMuteUntilMs: imageMuteUntilMs,
         ),
         permissionLookup: (senderId) =>
             permissionsBySender[senderId] ?? const DevicePermissions(),
+        onFileOfferReceived: (offer) {
+          receivedOffers.add(offer);
+        },
         onFileCompleted: ({
           required transferId,
           required fileName,
@@ -357,6 +366,82 @@ void main() {
       try {
         await File(previewPath).delete();
       } catch (_) {}
+    });
+
+    test('supports metadata-only file offer and authenticated pull download',
+        () async {
+      final srcFile = File(p.join(tempRoot.path, 'offer_doc.pdf'));
+      final payload = List.generate(2048, (i) => 'Offer line $i\n').join();
+      await srcFile.writeAsString(payload);
+      final expectedSha = sha256.convert(await srcFile.readAsBytes()).toString();
+
+      final offerId = server.registerOutgoingOffer(
+        filePath: srcFile.path,
+        fileName: 'offer_doc.pdf',
+        mimeType: 'application/pdf',
+      );
+      final peer = PeerDevice(
+        id: 'receiver-pc',
+        name: 'Test Linux PC',
+        host: '127.0.0.1',
+        port: boundPort,
+        token: 'top-secret-token',
+      );
+      final offer = IncomingFileOffer(
+        offerId: offerId,
+        senderId: 'sender-ok',
+        senderName: 'Linux PC',
+        senderHost: '127.0.0.1',
+        senderPort: boundPort,
+        senderToken: 'top-secret-token',
+        fileName: 'offer_doc.pdf',
+        fileSize: await srcFile.length(),
+        mimeType: 'application/pdf',
+        clipKind: 'clipboard_file',
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+      );
+
+      final sendRes = await client.sendFileOffer(target: peer, offer: offer);
+      expect(sendRes.ok, isTrue, reason: sendRes.error);
+      expect(receivedOffers.length, 1);
+      expect(receivedOffers.first.fileName, 'offer_doc.pdf');
+
+      final pulledPath = p.join(tempRoot.path, 'pulled_offer_doc.pdf');
+      final dl = await client.downloadFileOffer(
+        offer: receivedOffers.first,
+        destPath: pulledPath,
+      );
+      expect(dl.ok, isTrue, reason: dl.error);
+      expect(dl.sha256Hex, expectedSha);
+      expect(await File(pulledPath).readAsString(), payload);
+    });
+
+    test('ignores clipboard_image when imageMuteUntilMs is active', () async {
+      imageMuteUntilMs =
+          DateTime.now().add(const Duration(minutes: 30)).millisecondsSinceEpoch;
+      final imgFile = File(p.join(tempRoot.path, 'muted_shot.png'));
+      await imgFile.writeAsBytes(const [1, 2, 3, 4, 5, 6, 7, 8]);
+
+      final peer = PeerDevice(
+        id: 'receiver-pc',
+        name: 'Test Linux PC',
+        host: '127.0.0.1',
+        port: boundPort,
+        token: 'top-secret-token',
+      );
+
+      final res = await client.sendFile(
+        target: peer,
+        senderId: 'sender-ok',
+        senderName: 'Linux PC',
+        filePath: imgFile.path,
+        fileName: 'muted_shot.png',
+        mimeType: 'image/png',
+        clipKind: 'clipboard_image',
+      );
+      expect(res.ok, isTrue);
+      expect(res.ignoredReason, 'image_muted');
+      expect(completedFiles, isEmpty);
     });
   });
 }

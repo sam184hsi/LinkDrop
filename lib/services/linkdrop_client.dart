@@ -2,8 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+
 import '../models/clipboard_item.dart';
 import '../models/device.dart';
+import '../models/transfer_record.dart';
 
 class ProbeResult {
   const ProbeResult({
@@ -25,6 +28,7 @@ class FileUploadResult {
     this.savedPath,
     this.fileName,
     this.bytesSent = 0,
+    this.ignoredReason,
     this.error,
   });
 
@@ -32,6 +36,7 @@ class FileUploadResult {
   final String? savedPath;
   final String? fileName;
   final int bytesSent;
+  final String? ignoredReason;
   final String? error;
 }
 
@@ -143,6 +148,7 @@ class LinkDropClient {
           fileName: decoded['fileName'] as String? ?? fileName,
           savedPath: decoded['savedPath'] as String?,
           bytesSent: sentBytes,
+          ignoredReason: decoded['ignored'] as String?,
         );
       }
       String errMsg = 'HTTP ${resp.statusCode}';
@@ -243,4 +249,140 @@ class LinkDropClient {
       client.close(force: true);
     }
   }
+
+  /// Sends a lightweight metadata-only file offer so the receiver can confirm
+  /// in the notification bar before any file bytes are transferred.
+  Future<({bool ok, bool unsupported, String? error})> sendFileOffer({
+    required PeerDevice target,
+    required IncomingFileOffer offer,
+  }) async {
+    final client = _createClient();
+    try {
+      final uri = target.baseUri.resolve('/api/v1/files/offer');
+      final req = await client.postUrl(uri).timeout(_timeout);
+      req.headers.contentType = ContentType.json;
+      if (target.token.isNotEmpty) {
+        req.headers.set('X-LinkDrop-Token', target.token);
+      }
+      final bytes = utf8.encode(jsonEncode(offer.toJson()));
+      req.contentLength = bytes.length;
+      req.add(bytes);
+      final resp = await req.close().timeout(_timeout);
+      final body = await resp.transform(utf8.decoder).join().timeout(_timeout);
+      if (resp.statusCode == 200) {
+        return (ok: true, unsupported: false, error: null);
+      }
+      if (resp.statusCode == 404) {
+        return (ok: false, unsupported: true, error: 'HTTP 404');
+      }
+      String err = 'HTTP ${resp.statusCode}';
+      try {
+        final decoded = jsonDecode(body) as Map<String, dynamic>;
+        if (decoded['error'] != null) err = decoded['error'].toString();
+      } catch (_) {}
+      return (ok: false, unsupported: false, error: err);
+    } catch (e) {
+      return (ok: false, unsupported: false, error: e.toString());
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  /// Downloads an accepted file offer directly from the sender's server.
+  Future<
+      ({
+        bool ok,
+        int bytesReceived,
+        String? sha256Hex,
+        String? error,
+      })> downloadFileOffer({
+    required IncomingFileOffer offer,
+    required String destPath,
+    void Function(int receivedBytes, int totalBytes)? onProgress,
+  }) async {
+    final client = _createClient(connectionTimeout: const Duration(seconds: 10));
+    IOSink? sink;
+    final destFile = File(destPath);
+    try {
+      await destFile.parent.create(recursive: true);
+      final uri = Uri(
+        scheme: 'http',
+        host: offer.senderHost,
+        port: offer.senderPort,
+        path: '/api/v1/files/offer/${Uri.encodeComponent(offer.offerId)}',
+      );
+      final req = await client.getUrl(uri);
+      if (offer.senderToken.isNotEmpty) {
+        req.headers.set('X-LinkDrop-Token', offer.senderToken);
+      }
+      final resp = await req.close();
+      if (resp.statusCode != 200) {
+        final body = await resp.transform(utf8.decoder).join();
+        return (
+          ok: false,
+          bytesReceived: 0,
+          sha256Hex: null,
+          error: 'HTTP ${resp.statusCode}: $body',
+        );
+      }
+      final totalBytes =
+          resp.contentLength > 0 ? resp.contentLength : offer.fileSize;
+      sink = destFile.openWrite();
+      final digestSink = _ClientDigestSink();
+      final hashInput = sha256.startChunkedConversion(digestSink);
+      var received = 0;
+      var lastNotifyMs = 0;
+      onProgress?.call(0, totalBytes);
+
+      await for (final chunk in resp) {
+        sink.add(chunk);
+        hashInput.add(chunk);
+        received += chunk.length;
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (nowMs - lastNotifyMs >= 100) {
+          lastNotifyMs = nowMs;
+          onProgress?.call(received, totalBytes > 0 ? totalBytes : received);
+        }
+      }
+      await sink.flush();
+      await sink.close();
+      sink = null;
+      hashInput.close();
+      onProgress?.call(received, totalBytes > 0 ? totalBytes : received);
+
+      return (
+        ok: true,
+        bytesReceived: received,
+        sha256Hex: digestSink.value?.toString(),
+        error: null,
+      );
+    } catch (e) {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      try {
+        if (await destFile.exists()) await destFile.delete();
+      } catch (_) {}
+      return (
+        ok: false,
+        bytesReceived: 0,
+        sha256Hex: null,
+        error: e.toString(),
+      );
+    } finally {
+      client.close(force: true);
+    }
+  }
+}
+
+class _ClientDigestSink implements Sink<Digest> {
+  Digest? value;
+
+  @override
+  void add(Digest data) {
+    value = data;
+  }
+
+  @override
+  void close() {}
 }

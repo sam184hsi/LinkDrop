@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="14dp"
+    android:paddingEnd="14dp"
+    android:paddingTop="12dp"
+    android:paddingBottom="12dp">
+
+    <ImageView
+        android:id="@+id/offer_icon"
+        android:layout_width="44dp"
+        android:layout_height="44dp"
+        android:background="@drawable/bg_notif_btn"
+        android:contentDescription="文件图标"
+        android:padding="10dp"
+        android:scaleType="centerInside"
+        android:src="@drawable/ic_notif_file" />
+
+    <LinearLayout
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_weight="1"
+        android:layout_marginStart="12dp"
+        android:layout_marginEnd="10dp"
+        android:orientation="vertical">
+
+        <TextView
+            android:id="@+id/offer_title"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textColor="@color/notif_title"
+            android:textSize="14.5sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/offer_subtitle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="2dp"
+            android:ellipsize="end"
+            android:maxLines="1"
+            android:textColor="@color/notif_subtitle"
+            android:textSize="12sp" />
+    </LinearLayout>
+
+    <ImageView
+        android:id="@+id/offer_btn_accept"
+        android:layout_width="42dp"
+        android:layout_height="42dp"
+        android:background="@drawable/bg_notif_btn_save"
+        android:contentDescription="接收文件"
+        android:padding="9dp"
+        android:scaleType="centerInside"
+        android:src="@drawable/ic_notif_accept" />
+
+    <ImageView
+        android:id="@+id/offer_btn_decline"
+        android:layout_width="42dp"
+        android:layout_height="42dp"
+        android:layout_marginStart="8dp"
+        android:background="@drawable/bg_notif_btn_danger"
+        android:contentDescription="忽略文件"
+        android:padding="9dp"
+        android:scaleType="centerInside"
+        android:src="@drawable/ic_notif_decline" />
+</LinearLayout>

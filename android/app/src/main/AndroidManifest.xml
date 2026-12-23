@@ -74,6 +74,15 @@
             android:noHistory="true"
             android:launchMode="singleInstance" />
 
+        <activity
+            android:name=".ImageDeleteMuteActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity="dev.linkdrop.linkdrop.imgmute"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:launchMode="singleInstance" />
+
         <receiver
             android:name=".ImageActionReceiver"
             android:exported="false" />

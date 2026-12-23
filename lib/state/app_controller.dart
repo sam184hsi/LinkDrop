@@ -57,8 +57,11 @@ class AppController extends ChangeNotifier {
   StreamSubscription<List<String>>? _tempImagesRemovedSub;
   StreamSubscription<({List<String> refs, String? mediaUri})>?
       _tempImageKeptSub;
+  StreamSubscription<int>? _imageMuteSub;
+  StreamSubscription<({String offerId, bool accepted})>? _fileOfferDecisionSub;
   Timer? _probeTimer;
   Timer? _desktopClipTimer;
+  Timer? _muteTickTimer;
   bool _desktopClipPolling = false;
   bool _writingDesktopClip = false;
   String? _lastDesktopClipSig;
@@ -66,6 +69,7 @@ class AppController extends ChangeNotifier {
   int _trackedTempImageCount = 0;
 
   int get trackedTempImageCount => _trackedTempImageCount;
+  bool get isImageReceiveMuted => _settings?.isImageReceiveMuted ?? false;
 
   bool get _useDesktopRichClipboard =>
       (Platform.isLinux || Platform.isWindows || Platform.isMacOS) &&
@@ -79,6 +83,8 @@ class AppController extends ChangeNotifier {
   List<PeerDevice> _devices = const [];
   final List<TransferRecord> _transfers = [];
   final List<ClipboardEntry> _clipboardHistory = [];
+  final List<IncomingFileOffer> _pendingFileOffers = [];
+  final Map<String, int> _offerNotifIds = {};
   IncomingSharePayload? _pendingShare;
   String? _serverError;
   bool _probing = false;
@@ -90,6 +96,8 @@ class AppController extends ChangeNotifier {
   List<TransferRecord> get transfers => List.unmodifiable(_transfers);
   List<ClipboardEntry> get clipboardHistory =>
       List.unmodifiable(_clipboardHistory);
+  List<IncomingFileOffer> get pendingFileOffers =>
+      List.unmodifiable(_pendingFileOffers);
   IncomingSharePayload? get pendingShare => _pendingShare;
   bool get serverRunning => _server?.isRunning ?? false;
   int? get boundPort => _server?.boundPort;
@@ -124,6 +132,15 @@ class AppController extends ChangeNotifier {
         await _storage.saveSettings(_settings!);
       }
     }
+    if (Platform.isAndroid) {
+      final nativeMute = await _nativeBridge.getImageMuteUntilNative();
+      if (nativeMute > _settings!.imageMuteUntilMs) {
+        _settings = _settings!.copyWith(imageMuteUntilMs: nativeMute);
+        await _storage.saveSettings(_settings!);
+      } else if (_settings!.imageMuteUntilMs > 0) {
+        unawaited(_nativeBridge.syncImageMuteNative(_settings!.imageMuteUntilMs));
+      }
+    }
     _devices = await _storage.loadDevices();
     _localIps = await TailscaleDiscovery.detectLocalIps();
 
@@ -139,11 +156,13 @@ class AppController extends ChangeNotifier {
           port: s.port,
           globalAcceptFiles: s.globalAcceptFiles,
           globalAcceptClipboard: s.globalAcceptClipboard,
+          imageMuteUntilMs: s.imageMuteUntilMs,
         );
       },
       permissionLookup: _lookupPermissions,
       onFileProgress: _handleIncomingFileProgress,
       onFileCompleted: _handleIncomingFileCompleted,
+      onFileOfferReceived: _handleIncomingFileOffer,
       onClipboardReceived: _handleIncomingClipboard,
       onPeerPaired: _handleIncomingPair,
       filePersistHook: Platform.isAndroid ? _androidSafPersistHook : null,
@@ -216,6 +235,27 @@ class AppController extends ChangeNotifier {
       }
       unawaited(_refreshTempImageCount());
       if (changed) notifyListeners();
+    });
+    _imageMuteSub = _nativeBridge.onImageMuteChanged.listen((untilMs) async {
+      if (_settings == null) return;
+      _settings = _settings!.copyWith(imageMuteUntilMs: untilMs);
+      await _storage.saveSettings(_settings!);
+      notifyListeners();
+    });
+    _fileOfferDecisionSub = _nativeBridge.onFileOfferDecision.listen((ev) {
+      if (ev.accepted) {
+        unawaited(acceptFileOffer(ev.offerId));
+      } else {
+        declineFileOffer(ev.offerId);
+      }
+    });
+    _muteTickTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (_settings == null || _settings!.imageMuteUntilMs <= 0) return;
+      if (!_settings!.isImageReceiveMuted) {
+        unawaited(clearImageReceiveMute());
+      } else {
+        notifyListeners();
+      }
     });
     unawaited(_syncNativeQuickPush());
     unawaited(_syncNativeImagePolicy());
@@ -469,6 +509,7 @@ class AppController extends ChangeNotifier {
     }
     if (Platform.isAndroid) {
       unawaited(_syncNativeImagePolicy());
+      unawaited(_nativeBridge.syncImageMuteNative(next.imageMuteUntilMs));
       if (next.keepAliveInBackground) {
         unawaited(
           _nativeBridge.startKeepAlive(
@@ -521,6 +562,59 @@ class AppController extends ChangeNotifier {
         createdAtMs: DateTime.now().millisecondsSinceEpoch,
       ),
     );
+
+    // When sending from desktop to a mobile device, send a lightweight offer first so
+    // the phone can confirm in the notification bar before downloading bytes.
+    if (target.platform == DevicePlatform.android &&
+        _server != null &&
+        preferredLocalIp != '127.0.0.1') {
+      final offerId = _server!.registerOutgoingOffer(
+        filePath: filePath,
+        fileName: fileName,
+        mimeType: mimeType,
+      );
+      final offer = IncomingFileOffer(
+        offerId: offerId,
+        senderId: settings.deviceId,
+        senderName: settings.deviceName,
+        senderHost: preferredLocalIp,
+        senderPort: boundPort ?? settings.port,
+        senderToken: settings.token,
+        fileName: fileName,
+        fileSize: totalBytes,
+        mimeType: mimeType,
+        clipKind: 'file',
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      final offerRes = await _client.sendFileOffer(target: target, offer: offer);
+      if (offerRes.ok) {
+        _updateTransfer(
+          transferId,
+          transferredBytes: totalBytes,
+          status: TransferStatus.completed,
+          savedPath: '已推送通知到 ${target.name}，等待确认接收',
+        );
+        return FileUploadResult(
+          ok: true,
+          fileName: fileName,
+          savedPath: '已发送接收询问',
+          bytesSent: 0,
+        );
+      }
+      if (!offerRes.unsupported) {
+        _updateTransfer(
+          transferId,
+          status: TransferStatus.failed,
+          errorMessage: offerRes.error,
+        );
+        return FileUploadResult(
+          ok: false,
+          fileName: fileName,
+          error: offerRes.error,
+        );
+      }
+      // Fall through to direct upload for older peers that return 404.
+    }
 
     final result = await _client.sendFile(
       target: target,
@@ -729,6 +823,185 @@ class AppController extends ChangeNotifier {
     return count;
   }
 
+  Future<void> muteImageReceiveFor(Duration duration) async {
+    final untilMs = DateTime.now().add(duration).millisecondsSinceEpoch;
+    await updateSettings(settings.copyWith(imageMuteUntilMs: untilMs));
+  }
+
+  Future<void> clearImageReceiveMute() async {
+    await updateSettings(settings.copyWith(imageMuteUntilMs: 0));
+  }
+
+  Future<void> _handleIncomingFileOffer(IncomingFileOffer offer) async {
+    _pendingFileOffers.removeWhere((o) => o.offerId == offer.offerId);
+    _pendingFileOffers.insert(0, offer);
+    if (_pendingFileOffers.length > 20) {
+      _pendingFileOffers.removeRange(20, _pendingFileOffers.length);
+    }
+    notifyListeners();
+
+    final perms = _lookupPermissions(offer.senderId);
+    final shouldAsk = Platform.isAndroid
+        ? settings.confirmBeforeReceiveFile
+        : !perms.autoAcceptFiles;
+
+    if (!shouldAsk) {
+      unawaited(acceptFileOffer(offer.offerId));
+      return;
+    }
+
+    if (Platform.isAndroid) {
+      final prefix = offer.clipKind == 'clipboard_file' ? '电脑复制文件' : '电脑发来文件';
+      final notifId = await _nativeBridge.notifyFileOfferEvent(
+        offerId: offer.offerId,
+        title: '$prefix · ${offer.formattedSize}',
+        fileName: offer.fileName,
+        subtitle: offer.fileName,
+      );
+      if (notifId > 0) {
+        _offerNotifIds[offer.offerId] = notifId;
+      }
+    }
+  }
+
+  Future<void> acceptFileOffer(String offerId) async {
+    final idx = _pendingFileOffers.indexWhere((o) => o.offerId == offerId);
+    if (idx < 0) return;
+    final offer = _pendingFileOffers.removeAt(idx);
+    final notifId = _offerNotifIds.remove(offerId);
+    if (notifId != null) {
+      unawaited(_nativeBridge.cancelNotificationNative(notifId));
+    }
+    notifyListeners();
+
+    final transferId =
+        'rx-offer-${DateTime.now().microsecondsSinceEpoch}-${offer.fileName.hashCode.abs()}';
+    _upsertTransfer(
+      TransferRecord(
+        id: transferId,
+        fileName: offer.fileName,
+        peerName: offer.senderName,
+        direction: TransferDirection.receiving,
+        totalBytes: offer.fileSize,
+        status: TransferStatus.transferring,
+        createdAtMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+
+    final safeName = LinkDropServer.sanitizeFileName(offer.fileName);
+    final saveDir = Directory(settings.saveDirectory);
+    final stagingDir =
+        Directory(p.join(Directory.systemTemp.path, 'linkdrop_offer_in'));
+    final stagedFile =
+        await LinkDropServer.allocateUniqueFile(stagingDir, safeName);
+
+    final dl = await _client.downloadFileOffer(
+      offer: offer,
+      destPath: stagedFile.path,
+      onProgress: (received, total) {
+        _updateTransfer(
+          transferId,
+          transferredBytes: received,
+          status: TransferStatus.transferring,
+        );
+      },
+    );
+
+    if (!dl.ok) {
+      _updateTransfer(
+        transferId,
+        status: TransferStatus.failed,
+        errorMessage: dl.error ?? '下载失败',
+      );
+      if (Platform.isAndroid) {
+        unawaited(
+          _nativeBridge.notifyEvent(
+            title: '接收文件失败',
+            body: '${offer.fileName}：${dl.error ?? "连接失败"}',
+          ),
+        );
+      }
+      return;
+    }
+
+    var finalPath = stagedFile.path;
+    String? localCachePath;
+    final isImg = offer.mimeType.toLowerCase().startsWith('image/');
+    if (isImg) {
+      try {
+        final previewDir = Directory(
+          p.join(Directory.systemTemp.path, 'linkdrop_img_previews'),
+        );
+        final preview =
+            await LinkDropServer.allocateUniqueFile(previewDir, safeName);
+        await stagedFile.copy(preview.path);
+        localCachePath = preview.path;
+      } catch (_) {}
+    }
+
+    if (Platform.isAndroid) {
+      final persisted = await _androidSafPersistHook(
+        tempFilePath: stagedFile.path,
+        fileName: safeName,
+        mimeType: offer.mimeType,
+        clipKind: offer.clipKind,
+      );
+      if (persisted != null && persisted.isNotEmpty) {
+        finalPath = persisted;
+        try {
+          await stagedFile.delete();
+        } catch (_) {}
+      } else {
+        final fallback =
+            await LinkDropServer.allocateUniqueFile(saveDir, safeName);
+        await stagedFile.copy(fallback.path);
+        try {
+          await stagedFile.delete();
+        } catch (_) {}
+        finalPath = fallback.path;
+      }
+    } else {
+      final dest = await LinkDropServer.allocateUniqueFile(saveDir, safeName);
+      await stagedFile.copy(dest.path);
+      try {
+        await stagedFile.delete();
+      } catch (_) {}
+      finalPath = dest.path;
+    }
+
+    _updateTransfer(
+      transferId,
+      transferredBytes: dl.bytesReceived,
+      status: TransferStatus.completed,
+      savedPath: finalPath,
+    );
+
+    await _handleIncomingFileCompleted(
+      transferId: transferId,
+      fileName: safeName,
+      senderId: offer.senderId,
+      senderName: offer.senderName,
+      mimeType: offer.mimeType,
+      clipKind: offer.clipKind,
+      savedPath: finalPath,
+      localCachePath: localCachePath ?? finalPath,
+      bytesReceived: dl.bytesReceived,
+      sha256Hex: dl.sha256Hex ?? '',
+    );
+  }
+
+  void declineFileOffer(String offerId) {
+    final before = _pendingFileOffers.length;
+    _pendingFileOffers.removeWhere((o) => o.offerId == offerId);
+    final notifId = _offerNotifIds.remove(offerId);
+    if (notifId != null) {
+      unawaited(_nativeBridge.cancelNotificationNative(notifId));
+    }
+    if (_pendingFileOffers.length != before) {
+      notifyListeners();
+    }
+  }
+
   Future<bool> copyFilesToClipboard(List<String> paths) async {
     if (_useDesktopRichClipboard) {
       return _applyDesktopFilesClipboard(paths);
@@ -838,9 +1111,9 @@ class AppController extends ChangeNotifier {
             mimeType: snap.imageMimeType,
             clipKind: 'clipboard_image',
           );
-          if (res.ok) {
+          if (res.ok && res.ignoredReason != 'image_muted') {
             okCount++;
-          } else {
+          } else if (!res.ok) {
             failCount++;
             lastError = '${target.name}: ${res.error ?? "失败"}';
           }
@@ -893,10 +1166,43 @@ class AppController extends ChangeNotifier {
       String? lastError;
       for (final file in allowed) {
         final fileName = p.basename(file.path);
+        final fileSize = await file.length();
         final mime = _guessMimeType(file.path);
+        final offerId = _server?.registerOutgoingOffer(
+          filePath: file.path,
+          fileName: fileName,
+          mimeType: mime,
+        );
         var sentAny = false;
         await Future.wait(
           targets.map((target) async {
+            if (offerId != null && preferredLocalIp != '127.0.0.1') {
+              final offer = IncomingFileOffer(
+                offerId: offerId,
+                senderId: settings.deviceId,
+                senderName: settings.deviceName,
+                senderHost: preferredLocalIp,
+                senderPort: boundPort ?? settings.port,
+                senderToken: settings.token,
+                fileName: fileName,
+                fileSize: fileSize,
+                mimeType: mime,
+                clipKind: 'clipboard_file',
+                timestampMs: DateTime.now().millisecondsSinceEpoch,
+              );
+              final offerRes =
+                  await _client.sendFileOffer(target: target, offer: offer);
+              if (offerRes.ok) {
+                okCount++;
+                sentAny = true;
+                return;
+              }
+              if (!offerRes.unsupported) {
+                failCount++;
+                lastError = '${target.name}: ${offerRes.error ?? "失败"}';
+                return;
+              }
+            }
             final res = await _client.sendFile(
               target: target,
               senderId: settings.deviceId,
@@ -1342,10 +1648,13 @@ class AppController extends ChangeNotifier {
   void dispose() {
     _probeTimer?.cancel();
     _desktopClipTimer?.cancel();
+    _muteTickTimer?.cancel();
     _shareSub?.cancel();
     _quickClipSub?.cancel();
     _tempImagesRemovedSub?.cancel();
     _tempImageKeptSub?.cancel();
+    _imageMuteSub?.cancel();
+    _fileOfferDecisionSub?.cancel();
     _clipboardSync?.dispose();
     unawaited(_richClipboard.dispose());
     _nativeBridge.dispose();

@@ -23,6 +23,8 @@ class AppSettings {
     this.keepAliveInBackground = true,
     this.maxTempImages = 10,
     this.deleteImageAfterShare = true,
+    this.confirmBeforeReceiveFile = true,
+    this.imageMuteUntilMs = 0,
   });
 
   final String deviceId;
@@ -41,6 +43,13 @@ class AppSettings {
   final int maxTempImages;
   /// Automatically remove temporary received screenshot from Gallery after sharing.
   final bool deleteImageAfterShare;
+  /// Ask in the notification bar before downloading incoming file offers on mobile.
+  final bool confirmBeforeReceiveFile;
+  /// Epoch ms until which incoming clipboard screenshots are ignored (0 = active).
+  final int imageMuteUntilMs;
+
+  bool get isImageReceiveMuted =>
+      imageMuteUntilMs > DateTime.now().millisecondsSinceEpoch;
 
   AppSettings copyWith({
     String? deviceId,
@@ -58,6 +67,8 @@ class AppSettings {
     bool? keepAliveInBackground,
     int? maxTempImages,
     bool? deleteImageAfterShare,
+    bool? confirmBeforeReceiveFile,
+    int? imageMuteUntilMs,
   }) {
     return AppSettings(
       deviceId: deviceId ?? this.deviceId,
@@ -79,6 +90,9 @@ class AppSettings {
       maxTempImages: maxTempImages ?? this.maxTempImages,
       deleteImageAfterShare:
           deleteImageAfterShare ?? this.deleteImageAfterShare,
+      confirmBeforeReceiveFile:
+          confirmBeforeReceiveFile ?? this.confirmBeforeReceiveFile,
+      imageMuteUntilMs: imageMuteUntilMs ?? this.imageMuteUntilMs,
     );
   }
 }
@@ -98,6 +112,9 @@ class StorageService {
   static const _kKeepAliveBackground = 'linkdrop_keep_alive_bg';
   static const _kMaxTempImages = 'linkdrop_max_temp_images';
   static const _kDeleteImageAfterShare = 'linkdrop_delete_image_after_share';
+  static const _kConfirmBeforeReceiveFile =
+      'linkdrop_confirm_before_receive_file';
+  static const _kImageMuteUntilMs = 'linkdrop_image_mute_until_ms';
   static const _kPeers = 'linkdrop_peers_json';
 
   static String generateRandomToken({int length = 12}) {
@@ -179,6 +196,9 @@ class StorageService {
       keepAliveInBackground: prefs.getBool(_kKeepAliveBackground) ?? true,
       maxTempImages: prefs.getInt(_kMaxTempImages) ?? 10,
       deleteImageAfterShare: prefs.getBool(_kDeleteImageAfterShare) ?? true,
+      confirmBeforeReceiveFile:
+          prefs.getBool(_kConfirmBeforeReceiveFile) ?? true,
+      imageMuteUntilMs: prefs.getInt(_kImageMuteUntilMs) ?? 0,
     );
   }
 
@@ -203,6 +223,8 @@ class StorageService {
     await prefs.setBool(_kKeepAliveBackground, s.keepAliveInBackground);
     await prefs.setInt(_kMaxTempImages, s.maxTempImages);
     await prefs.setBool(_kDeleteImageAfterShare, s.deleteImageAfterShare);
+    await prefs.setBool(_kConfirmBeforeReceiveFile, s.confirmBeforeReceiveFile);
+    await prefs.setInt(_kImageMuteUntilMs, s.imageMuteUntilMs);
   }
 
   Future<List<PeerDevice>> loadDevices() async {

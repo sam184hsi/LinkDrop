@@ -75,6 +75,8 @@ class _ClipboardPageState extends State<ClipboardPage> {
     final settings = widget.controller.settings;
     final devices = widget.controller.devices;
     final history = widget.controller.clipboardHistory;
+    final pendingOffers = widget.controller.pendingFileOffers;
+    final isMuted = widget.controller.isImageReceiveMuted;
 
     return Scaffold(
       appBar: AppBar(
@@ -95,6 +97,141 @@ class _ClipboardPageState extends State<ClipboardPage> {
       body: ListView(
         padding: const EdgeInsets.fromLTRB(18, 6, 18, 112),
         children: [
+          if (isMuted) ...[
+            GlassCard(
+              padding: const EdgeInsets.all(14),
+              child: Row(
+                children: [
+                  Container(
+                    width: 38,
+                    height: 38,
+                    decoration: BoxDecoration(
+                      color: c.warning.withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(11),
+                    ),
+                    child: Icon(
+                      Icons.notifications_paused_rounded,
+                      size: 20,
+                      color: c.warning,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          '已暂停接收电脑截图',
+                          style: TextStyle(
+                            fontSize: 14,
+                            fontWeight: FontWeight.w600,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          _formatMuteUntil(settings.imageMuteUntilMs),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  GlassButton(
+                    label: '取消限制',
+                    compact: true,
+                    onTap: () async {
+                      await widget.controller.clearImageReceiveMute();
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('已恢复接收电脑截图')),
+                        );
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
+          if (pendingOffers.isNotEmpty) ...[
+            SectionHeading(
+              '待确认接收的文件',
+              trailing: QuietBadge(text: '${pendingOffers.length}'),
+            ),
+            ...pendingOffers.map(
+              (offer) => GlassCard(
+                radius: 18,
+                padding: const EdgeInsets.all(13),
+                margin: const EdgeInsets.only(bottom: 10),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: c.accentSoft,
+                        borderRadius: BorderRadius.circular(11),
+                      ),
+                      child: Icon(
+                        Icons.insert_drive_file_outlined,
+                        size: 20,
+                        color: c.accent,
+                      ),
+                    ),
+                    const SizedBox(width: 11),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            offer.fileName,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: FontWeight.w600,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '${offer.formattedSize} · 来自 ${offer.senderName}',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: c.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    GlassButton(
+                      label: '接收',
+                      compact: true,
+                      onTap: () => widget.controller.acceptFileOffer(offer.offerId),
+                    ),
+                    const SizedBox(width: 6),
+                    GlassButton(
+                      label: '忽略',
+                      primary: false,
+                      compact: true,
+                      onTap: () =>
+                          widget.controller.declineFileOffer(offer.offerId),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+          ],
           SizedBox(
             width: double.infinity,
             child: GlassButton(
@@ -241,6 +378,38 @@ class _ClipboardPageState extends State<ClipboardPage> {
                   ),
                 ),
                 if (Platform.isAndroid) ...[
+                  const Divider(),
+                  SwitchListTile(
+                    title: const Text('收到文件前先通知栏询问'),
+                    subtitle: const Text('电脑复制或发来文件时先询问，点击接收再下载，避免误传'),
+                    value: settings.confirmBeforeReceiveFile,
+                    onChanged: (v) => widget.controller.updateSettings(
+                      settings.copyWith(confirmBeforeReceiveFile: v),
+                    ),
+                  ),
+                  const Divider(),
+                  ListTile(
+                    title: const Text('截图免打扰（暂停接收截图）'),
+                    subtitle: Text(
+                      isMuted
+                          ? _formatMuteUntil(settings.imageMuteUntilMs)
+                          : '正常接收电脑截图 · 也可在弹窗删除按钮中快速暂停',
+                    ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        QuietBadge(
+                          text: isMuted ? '已暂停' : '开启中',
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          color: c.textTertiary,
+                        ),
+                      ],
+                    ),
+                    onTap: () => _showImageMuteSheet(context),
+                  ),
                   const Divider(),
                   SwitchListTile(
                     title: const Text('截图分享后自动删除'),
@@ -558,6 +727,103 @@ class _ClipboardPageState extends State<ClipboardPage> {
             ],
           ),
         ],
+      ),
+    );
+  }
+
+  String _formatMuteUntil(int untilMs) {
+    final now = DateTime.now();
+    final target = DateTime.fromMillisecondsSinceEpoch(untilMs);
+    final diff = target.difference(now);
+    final hm =
+        '${target.hour.toString().padLeft(2, '0')}:${target.minute.toString().padLeft(2, '0')}';
+    final dayPrefix = target.day == now.day ? '' : '明日 ';
+    if (diff.inMinutes < 1) return '即将恢复接收（$dayPrefix$hm）';
+    if (diff.inHours >= 1) {
+      final h = diff.inHours;
+      final m = diff.inMinutes % 60;
+      return '还剩 $h 小时${m > 0 ? ' $m 分钟' : ''} · $dayPrefix$hm 自动恢复';
+    }
+    return '还剩 ${diff.inMinutes} 分钟 · $dayPrefix$hm 自动恢复';
+  }
+
+  void _showImageMuteSheet(BuildContext context) {
+    final c = AppColors.of(context);
+    final isMuted = widget.controller.isImageReceiveMuted;
+    const options = [
+      ('10 分钟', Duration(minutes: 10)),
+      ('30 分钟', Duration(minutes: 30)),
+      ('60 分钟', Duration(minutes: 60)),
+      ('一天 (24h)', Duration(hours: 24)),
+    ];
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(14, 0, 14, 20),
+        child: GlassCard(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '截图接收免打扰',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: c.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                isMuted
+                    ? _formatMuteUntil(widget.controller.settings.imageMuteUntilMs)
+                    : '暂停期间电脑截图将不会发送到手机，文字和文件不受影响',
+                style: TextStyle(fontSize: 12, color: c.textSecondary),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: options.map((opt) {
+                  return PillToggle(
+                    label: opt.$1,
+                    selected: false,
+                    onChanged: (_) async {
+                      await widget.controller.muteImageReceiveFor(opt.$2);
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text('${opt.$1}内不再接收电脑截图')),
+                        );
+                      }
+                    },
+                  );
+                }).toList(),
+              ),
+              if (isMuted) ...[
+                const SizedBox(height: 14),
+                const Divider(),
+                const SizedBox(height: 8),
+                GlassButton(
+                  label: '立即恢复接收电脑截图',
+                  icon: Icons.notifications_active_outlined,
+                  compact: true,
+                  onTap: () async {
+                    await widget.controller.clearImageReceiveMute();
+                    if (ctx.mounted) Navigator.pop(ctx);
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('已取消限制，恢复接收电脑截图')),
+                      );
+                    }
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }

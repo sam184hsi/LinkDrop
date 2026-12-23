@@ -92,3 +92,69 @@ class TransferRecord {
     return '${(bytes / (1024 * 1024 * 1024)).toStringAsFixed(2)} GB';
   }
 }
+
+/// Lightweight metadata-only file offer sent before streaming file bytes,
+/// allowing the receiving device (e.g. Android) to ask the user in the
+/// notification bar before downloading anything.
+class IncomingFileOffer {
+  const IncomingFileOffer({
+    required this.offerId,
+    required this.senderId,
+    required this.senderName,
+    required this.senderHost,
+    required this.senderPort,
+    required this.senderToken,
+    required this.fileName,
+    required this.fileSize,
+    this.mimeType = 'application/octet-stream',
+    this.clipKind = 'clipboard_file',
+    required this.timestampMs,
+  });
+
+  final String offerId;
+  final String senderId;
+  final String senderName;
+  final String senderHost;
+  final int senderPort;
+  final String senderToken;
+  final String fileName;
+  final int fileSize;
+  final String mimeType;
+  final String clipKind;
+  final int timestampMs;
+
+  String get formattedSize => TransferRecord.formatBytes(fileSize);
+
+  Map<String, dynamic> toJson() => {
+        'offerId': offerId,
+        'senderId': senderId,
+        'senderName': senderName,
+        'senderHost': senderHost,
+        'senderPort': senderPort,
+        'senderToken': senderToken,
+        'fileName': fileName,
+        'fileSize': fileSize,
+        'mimeType': mimeType,
+        'clipKind': clipKind,
+        'timestampMs': timestampMs,
+      };
+
+  factory IncomingFileOffer.fromJson(Map<String, dynamic> json) {
+    return IncomingFileOffer(
+      offerId: (json['offerId'] as String?)?.trim() ?? '',
+      senderId: (json['senderId'] as String?)?.trim() ?? '',
+      senderName: (json['senderName'] as String?)?.trim() ?? 'Peer',
+      senderHost: (json['senderHost'] as String?)?.trim() ?? '',
+      senderPort: (json['senderPort'] as num?)?.toInt() ?? 53320,
+      senderToken: (json['senderToken'] as String?)?.trim() ?? '',
+      fileName: (json['fileName'] as String?)?.trim() ?? 'file.bin',
+      fileSize: (json['fileSize'] as num?)?.toInt() ?? 0,
+      mimeType: (json['mimeType'] as String?)?.trim() ??
+          'application/octet-stream',
+      clipKind:
+          (json['clipKind'] as String?)?.trim().toLowerCase() ?? 'clipboard_file',
+      timestampMs: (json['timestampMs'] as num?)?.toInt() ??
+          DateTime.now().millisecondsSinceEpoch,
+    );
+  }
+}

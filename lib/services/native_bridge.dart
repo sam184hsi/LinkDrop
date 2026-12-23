@@ -36,6 +36,10 @@ class NativeBridge {
       StreamController<List<String>>.broadcast();
   final StreamController<({List<String> refs, String? mediaUri})>
       _tempImageKeptController = StreamController.broadcast();
+  final StreamController<int> _imageMuteChangedController =
+      StreamController<int>.broadcast();
+  final StreamController<({String offerId, bool accepted})>
+      _fileOfferDecisionController = StreamController.broadcast();
 
   Stream<IncomingSharePayload> get onIncomingShare => _shareController.stream;
   Stream<({String text, String sha256, int timestampMs})>
@@ -44,6 +48,9 @@ class NativeBridge {
       _tempImagesRemovedController.stream;
   Stream<({List<String> refs, String? mediaUri})> get onTempImageKept =>
       _tempImageKeptController.stream;
+  Stream<int> get onImageMuteChanged => _imageMuteChangedController.stream;
+  Stream<({String offerId, bool accepted})> get onFileOfferDecision =>
+      _fileOfferDecisionController.stream;
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     if (call.method == 'onShareReceived') {
@@ -82,6 +89,23 @@ class NativeBridge {
           if (refs.isNotEmpty) {
             _tempImageKeptController.add((refs: refs, mediaUri: mediaUri));
           }
+        }
+      }
+    } else if (call.method == 'onImageMuteChanged') {
+      final args = call.arguments;
+      if (args is Map) {
+        final untilMs = (args['untilMs'] as num?)?.toInt() ?? 0;
+        _imageMuteChangedController.add(untilMs);
+      }
+    } else if (call.method == 'onFileOfferDecision') {
+      final args = call.arguments;
+      if (args is Map) {
+        final offerId = args['offerId'] as String?;
+        final accepted = args['accepted'] == true;
+        if (offerId != null && offerId.isNotEmpty) {
+          _fileOfferDecisionController.add(
+            (offerId: offerId, accepted: accepted),
+          );
         }
       }
     }
@@ -338,6 +362,56 @@ class NativeBridge {
     }
   }
 
+  /// Syncs screenshot mute timestamp to native SharedPreferences.
+  Future<void> syncImageMuteNative(int untilMs) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<bool>('syncImageMuteNative', {
+        'untilMs': untilMs,
+      });
+    } catch (_) {}
+  }
+
+  /// Reads native screenshot mute timestamp (in case set while Flutter was backgrounded).
+  Future<int> getImageMuteUntilNative() async {
+    if (!Platform.isAndroid) return 0;
+    try {
+      return await _channel.invokeMethod<int>('getImageMuteUntilNative') ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Displays a full-width file confirmation pill in the notification bar with Accept/Decline buttons.
+  Future<int> notifyFileOfferEvent({
+    required String offerId,
+    required String title,
+    required String fileName,
+    required String subtitle,
+  }) async {
+    if (!Platform.isAndroid) return -1;
+    try {
+      return await _channel.invokeMethod<int>('notifyFileOfferEvent', {
+            'offerId': offerId,
+            'title': title,
+            'fileName': fileName,
+            'subtitle': subtitle,
+          }) ??
+          -1;
+    } catch (_) {
+      return -1;
+    }
+  }
+
+  Future<void> cancelNotificationNative(int notifId) async {
+    if (!Platform.isAndroid || notifId <= 0) return;
+    try {
+      await _channel.invokeMethod<bool>('cancelNotificationNative', {
+        'notifId': notifId,
+      });
+    } catch (_) {}
+  }
+
   /// Shows a custom pill-style floating notification on Android with right-aligned
   /// Share Arrow and Delete icon buttons.
   Future<void> notifyImageEvent({
@@ -493,5 +567,7 @@ class NativeBridge {
     _quickClipController.close();
     _tempImagesRemovedController.close();
     _tempImageKeptController.close();
+    _imageMuteChangedController.close();
+    _fileOfferDecisionController.close();
   }
 }

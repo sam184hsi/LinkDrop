@@ -12,6 +12,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 
 import '../models/clipboard_item.dart';
 import '../models/device.dart';
+import '../models/transfer_record.dart';
 
 typedef FilePersistHook = Future<String?> Function({
   required String tempFilePath,
@@ -56,6 +57,7 @@ class LinkDropServerConfig {
     this.port = 53320,
     this.globalAcceptFiles = true,
     this.globalAcceptClipboard = true,
+    this.imageMuteUntilMs = 0,
   });
 
   final String deviceId;
@@ -66,6 +68,24 @@ class LinkDropServerConfig {
   final int port;
   final bool globalAcceptFiles;
   final bool globalAcceptClipboard;
+  final int imageMuteUntilMs;
+
+  bool get isImageReceiveMuted =>
+      imageMuteUntilMs > DateTime.now().millisecondsSinceEpoch;
+}
+
+class _OutgoingOfferEntry {
+  const _OutgoingOfferEntry({
+    required this.filePath,
+    required this.fileName,
+    required this.mimeType,
+    required this.createdAtMs,
+  });
+
+  final String filePath;
+  final String fileName;
+  final String mimeType;
+  final int createdAtMs;
 }
 
 class LinkDropServer {
@@ -74,6 +94,7 @@ class LinkDropServer {
     required this.permissionLookup,
     this.onFileProgress,
     this.onFileCompleted,
+    this.onFileOfferReceived,
     this.onClipboardReceived,
     this.onPeerPaired,
     this.filePersistHook,
@@ -83,15 +104,39 @@ class LinkDropServer {
   final SenderPermissionLookup permissionLookup;
   final FileProgressCallback? onFileProgress;
   final FileCompletedCallback? onFileCompleted;
+  final FutureOr<void> Function(IncomingFileOffer offer)? onFileOfferReceived;
   final FutureOr<void> Function(ClipboardEntry entry)? onClipboardReceived;
   final FutureOr<void> Function(PeerDevice peer)? onPeerPaired;
   final FilePersistHook? filePersistHook;
 
   HttpServer? _httpServer;
   final Set<WebSocketChannel> _wsClients = {};
+  final Map<String, _OutgoingOfferEntry> _outgoingOffers = {};
 
   bool get isRunning => _httpServer != null;
   int? get boundPort => _httpServer?.port;
+
+  /// Registers a local file as a pullable offer (`GET /api/v1/files/offer/<id>`)
+  /// so receivers can confirm in the notification bar before downloading bytes.
+  String registerOutgoingOffer({
+    required String filePath,
+    required String fileName,
+    String mimeType = 'application/octet-stream',
+  }) {
+    final now = DateTime.now().millisecondsSinceEpoch;
+    _outgoingOffers.removeWhere(
+      (_, v) => now - v.createdAtMs > 30 * 60 * 1000,
+    );
+    final id =
+        'offer-${DateTime.now().microsecondsSinceEpoch}-${fileName.hashCode.abs()}';
+    _outgoingOffers[id] = _OutgoingOfferEntry(
+      filePath: filePath,
+      fileName: fileName,
+      mimeType: mimeType,
+      createdAtMs: now,
+    );
+    return id;
+  }
 
   static String sanitizeFileName(String raw) {
     final decoded = () {
@@ -130,6 +175,8 @@ class LinkDropServer {
       ..get('/api/v1/info', _handleInfo)
       ..post('/api/v1/pair', _handlePair)
       ..post('/api/v1/files/upload', _handleFileUpload)
+      ..post('/api/v1/files/offer', _handleFileOfferReceive)
+      ..get('/api/v1/files/offer/<offerId>', _handleFileOfferDownload)
       ..post('/api/v1/clipboard', _handleClipboard)
       ..get('/api/v1/ws', _handleWebSocket);
 
@@ -271,12 +318,76 @@ class LinkDropServer {
       'deviceId': cfg.deviceId,
       'deviceName': cfg.deviceName,
       'platform': cfg.platform.name,
-      'version': '1.3.0',
+      'version': '1.4.0',
       'port': boundPort ?? cfg.port,
       'requiresToken': cfg.token.isNotEmpty,
       'acceptingFiles': cfg.globalAcceptFiles,
       'acceptingClipboard': cfg.globalAcceptClipboard,
+      'supportsFileOffer': true,
+      'imageReceiveMuted': cfg.isImageReceiveMuted,
+      'imageMuteUntilMs': cfg.imageMuteUntilMs,
     });
+  }
+
+  Future<Response> _handleFileOfferReceive(Request request) async {
+    if (!_isAuthorized(request)) {
+      return _jsonResponse(401, {'ok': false, 'error': 'Invalid token'});
+    }
+    final cfg = configProvider();
+    final bodyStr = await request.readAsString();
+    Map<String, dynamic> data;
+    try {
+      data = jsonDecode(bodyStr) as Map<String, dynamic>;
+    } catch (_) {
+      return _jsonResponse(400, {'ok': false, 'error': 'Invalid JSON body'});
+    }
+    final offer = IncomingFileOffer.fromJson(data);
+    if (offer.offerId.isEmpty || offer.senderHost.isEmpty) {
+      return _jsonResponse(400, {'ok': false, 'error': 'Missing offerId/host'});
+    }
+    if (offer.senderId == cfg.deviceId) {
+      return _jsonResponse(200, {'ok': true, 'ignored': 'self-origin'});
+    }
+    final perms = permissionLookup(offer.senderId);
+    if (!cfg.globalAcceptFiles || !perms.allowReceiveFiles) {
+      return _jsonResponse(403, {
+        'ok': false,
+        'error': 'File receiving is disabled for this device',
+      });
+    }
+    await onFileOfferReceived?.call(offer);
+    return _jsonResponse(200, {
+      'ok': true,
+      'offerId': offer.offerId,
+      'queued': true,
+    });
+  }
+
+  Future<Response> _handleFileOfferDownload(
+    Request request,
+    String offerId,
+  ) async {
+    if (!_isAuthorized(request)) {
+      return _jsonResponse(401, {'ok': false, 'error': 'Invalid token'});
+    }
+    final entry = _outgoingOffers[offerId];
+    if (entry == null) {
+      return _jsonResponse(404, {'ok': false, 'error': 'Offer expired or not found'});
+    }
+    final file = File(entry.filePath);
+    if (!await file.exists()) {
+      _outgoingOffers.remove(offerId);
+      return _jsonResponse(404, {'ok': false, 'error': 'Source file no longer exists'});
+    }
+    final length = await file.length();
+    return Response.ok(
+      file.openRead(),
+      headers: {
+        'content-type': entry.mimeType,
+        'content-length': length.toString(),
+        'x-linkdrop-file-name': Uri.encodeComponent(entry.fileName),
+      },
+    );
   }
 
   Future<Response> _handleFileUpload(Request request) async {
@@ -313,6 +424,16 @@ class LinkDropServer {
     final clipKind =
         (request.headers['x-linkdrop-clip-kind']?.trim().toLowerCase()) ??
             'file';
+    if (clipKind == 'clipboard_image' && cfg.isImageReceiveMuted) {
+      try {
+        await request.read().drain<void>();
+      } catch (_) {}
+      return _jsonResponse(200, {
+        'ok': true,
+        'ignored': 'image_muted',
+        'muteUntilMs': cfg.imageMuteUntilMs,
+      });
+    }
     final transferId =
         'rx-${DateTime.now().microsecondsSinceEpoch}-${fileName.hashCode.abs()}';
 

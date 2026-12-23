@@ -22,12 +22,16 @@ class ImageActionReceiver : BroadcastReceiver() {
         const val ACTION_KEEP_IMAGE = "dev.linkdrop.linkdrop.ACTION_KEEP_IMAGE"
         const val ACTION_DELETE_IMAGE = "dev.linkdrop.linkdrop.ACTION_DELETE_IMAGE"
         const val ACTION_SHARE_CHOSEN = "dev.linkdrop.linkdrop.ACTION_SHARE_CHOSEN"
+        const val ACTION_ACCEPT_FILE_OFFER = "dev.linkdrop.linkdrop.ACTION_ACCEPT_FILE_OFFER"
+        const val ACTION_DECLINE_FILE_OFFER = "dev.linkdrop.linkdrop.ACTION_DECLINE_FILE_OFFER"
 
         const val EXTRA_NOTIF_ID = "notif_id"
         const val EXTRA_MEDIA_URI = "media_uri"
         const val EXTRA_IMAGE_PATH = "image_path"
         const val EXTRA_MIME_TYPE = "mime_type"
         const val EXTRA_DELETE_AFTER_SHARE = "delete_after_share"
+        const val EXTRA_OFFER_ID = "offer_id"
+        const val EXTRA_FILE_NAME = "file_name"
 
         private val executor = Executors.newSingleThreadExecutor()
         private val mainHandler = Handler(Looper.getMainLooper())
@@ -117,6 +121,22 @@ class ImageActionReceiver : BroadcastReceiver() {
                     } finally {
                         pending.finish()
                     }
+                }
+            }
+            ACTION_ACCEPT_FILE_OFFER -> {
+                val offerId = intent.getStringExtra(EXTRA_OFFER_ID) ?: return
+                val fileName = intent.getStringExtra(EXTRA_FILE_NAME) ?: "文件"
+                MainActivity.notifyFileOfferDecision(offerId, accepted = true)
+                mainHandler.post {
+                    Toast.makeText(appCtx, "正在接收 $fileName...", Toast.LENGTH_SHORT).show()
+                }
+            }
+            ACTION_DECLINE_FILE_OFFER -> {
+                val offerId = intent.getStringExtra(EXTRA_OFFER_ID) ?: return
+                val fileName = intent.getStringExtra(EXTRA_FILE_NAME) ?: "文件"
+                MainActivity.notifyFileOfferDecision(offerId, accepted = false)
+                mainHandler.post {
+                    Toast.makeText(appCtx, "已忽略 $fileName", Toast.LENGTH_SHORT).show()
                 }
             }
         }

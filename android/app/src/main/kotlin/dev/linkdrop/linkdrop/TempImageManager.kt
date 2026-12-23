@@ -27,7 +27,27 @@ object TempImageManager {
     private const val KEY_KEPT_JSON = "kept_refs_json"
     private const val KEY_MAX_IMAGES = "max_temp_images"
     private const val KEY_DELETE_AFTER_SHARE = "delete_after_share"
+    private const val KEY_IMAGE_MUTE_UNTIL_MS = "image_mute_until_ms"
     private const val DEFAULT_MAX_IMAGES = 10
+
+    @Synchronized
+    fun getImageMuteUntil(context: Context): Long {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getLong(KEY_IMAGE_MUTE_UNTIL_MS, 0L)
+    }
+
+    @Synchronized
+    fun setImageMuteUntil(context: Context, untilMs: Long, notifyFlutter: Boolean = true) {
+        val appCtx = context.applicationContext
+        val normalized = if (untilMs > System.currentTimeMillis()) untilMs else 0L
+        appCtx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putLong(KEY_IMAGE_MUTE_UNTIL_MS, normalized)
+            .apply()
+        if (notifyFlutter) {
+            MainActivity.notifyImageMuteChanged(normalized)
+        }
+    }
 
     @Synchronized
     fun getMaxImages(context: Context): Int {

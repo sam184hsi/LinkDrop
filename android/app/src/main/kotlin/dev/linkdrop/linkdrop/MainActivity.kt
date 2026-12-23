@@ -90,6 +90,30 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+
+        fun notifyImageMuteChanged(untilMs: Long) {
+            staticMainHandler.post {
+                try {
+                    activeChannel?.invokeMethod(
+                        "onImageMuteChanged",
+                        mapOf("untilMs" to untilMs)
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        fun notifyFileOfferDecision(offerId: String, accepted: Boolean) {
+            staticMainHandler.post {
+                try {
+                    activeChannel?.invokeMethod(
+                        "onFileOfferDecision",
+                        mapOf("offerId" to offerId, "accepted" to accepted)
+                    )
+                } catch (_: Exception) {
+                }
+            }
+        }
     }
 
     private var methodChannel: MethodChannel? = null
@@ -225,6 +249,33 @@ class MainActivity : FlutterActivity() {
                         val count = TempImageManager.getTrackedCount(this)
                         mainHandler.post { result.success(count) }
                     }
+                }
+                "syncImageMuteNative" -> {
+                    val untilMs = (call.argument<Number>("untilMs"))?.toLong() ?: 0L
+                    TempImageManager.setImageMuteUntil(this, untilMs, notifyFlutter = false)
+                    result.success(true)
+                }
+                "getImageMuteUntilNative" -> {
+                    result.success(TempImageManager.getImageMuteUntil(this))
+                }
+                "notifyFileOfferEvent" -> {
+                    val offerId = call.argument<String>("offerId") ?: ""
+                    val title = call.argument<String>("title") ?: "电脑文件"
+                    val fileName = call.argument<String>("fileName") ?: "文件"
+                    val subtitle = call.argument<String>("subtitle") ?: fileName
+                    val notifId = showFileOfferNotification(offerId, title, fileName, subtitle)
+                    result.success(notifId)
+                }
+                "cancelNotificationNative" -> {
+                    val notifId = call.argument<Int>("notifId") ?: -1
+                    if (notifId > 0) {
+                        try {
+                            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+                            nm.cancel(notifId)
+                        } catch (_: Exception) {
+                        }
+                    }
+                    result.success(true)
                 }
                 "notifyEvent" -> {
                     val title = call.argument<String>("title") ?: "LinkDrop"
@@ -657,13 +708,15 @@ class MainActivity : FlutterActivity() {
             }
             val keepPi = PendingIntent.getBroadcast(this, reqSalt + 15000, keepIntent, piFlags)
 
-            val deleteIntent = Intent(this, ImageActionReceiver::class.java).apply {
-                action = ImageActionReceiver.ACTION_DELETE_IMAGE
-                putExtra(ImageActionReceiver.EXTRA_NOTIF_ID, notifId)
-                putExtra(ImageActionReceiver.EXTRA_MEDIA_URI, shareUriStr)
-                putExtra(ImageActionReceiver.EXTRA_IMAGE_PATH, imagePath)
+            val deleteIntent = Intent(this, ImageDeleteMuteActivity::class.java).apply {
+                putExtra(ImageDeleteMuteActivity.EXTRA_NOTIF_ID, notifId)
+                putExtra(ImageDeleteMuteActivity.EXTRA_MEDIA_URI, shareUriStr)
+                putExtra(ImageDeleteMuteActivity.EXTRA_IMAGE_PATH, imagePath)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                    Intent.FLAG_ACTIVITY_NO_ANIMATION
             }
-            val deletePi = PendingIntent.getBroadcast(this, reqSalt + 20000, deleteIntent, piFlags)
+            val deletePi = PendingIntent.getActivity(this, reqSalt + 20000, deleteIntent, piFlags)
 
             val density = resources.displayMetrics.density
             var roundedThumb: Bitmap? = null
@@ -734,6 +787,80 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             showEventNotification(title, body)
         }
+    }
+
+    private fun showFileOfferNotification(
+        offerId: String,
+        title: String,
+        fileName: String,
+        subtitle: String
+    ): Int {
+        val notifId = eventNotifCounter.incrementAndGet()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                return -1
+            }
+            KeepAliveService.ensureChannels(this)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val openPi = PendingIntent.getActivity(this, notifId, openIntent, piFlags)
+
+            val acceptIntent = Intent(this, ImageActionReceiver::class.java).apply {
+                action = ImageActionReceiver.ACTION_ACCEPT_FILE_OFFER
+                putExtra(ImageActionReceiver.EXTRA_NOTIF_ID, notifId)
+                putExtra(ImageActionReceiver.EXTRA_OFFER_ID, offerId)
+                putExtra(ImageActionReceiver.EXTRA_FILE_NAME, fileName)
+            }
+            val acceptPi = PendingIntent.getBroadcast(this, notifId + 30000, acceptIntent, piFlags)
+
+            val declineIntent = Intent(this, ImageActionReceiver::class.java).apply {
+                action = ImageActionReceiver.ACTION_DECLINE_FILE_OFFER
+                putExtra(ImageActionReceiver.EXTRA_NOTIF_ID, notifId)
+                putExtra(ImageActionReceiver.EXTRA_OFFER_ID, offerId)
+                putExtra(ImageActionReceiver.EXTRA_FILE_NAME, fileName)
+            }
+            val declinePi = PendingIntent.getBroadcast(this, notifId + 40000, declineIntent, piFlags)
+
+            val view = RemoteViews(packageName, R.layout.notification_file_offer).apply {
+                setTextViewText(R.id.offer_title, title)
+                setTextViewText(R.id.offer_subtitle, subtitle)
+                setOnClickPendingIntent(R.id.offer_btn_accept, acceptPi)
+                setOnClickPendingIntent(R.id.offer_btn_decline, declinePi)
+            }
+
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, KeepAliveService.EVENTS_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+                    .setPriority(Notification.PRIORITY_HIGH)
+                    .setDefaults(Notification.DEFAULT_ALL)
+            }
+            builder
+                .setContentTitle(title)
+                .setContentText(subtitle)
+                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setAutoCancel(true)
+                .setOnlyAlertOnce(false)
+                .setGroup("linkdrop_file_offer_$notifId")
+                .setGroupAlertBehavior(Notification.GROUP_ALERT_ALL)
+                .setContentIntent(openPi)
+                .setCustomContentView(view)
+                .setCustomBigContentView(view)
+                .setCustomHeadsUpContentView(view)
+
+            nm.notify(notifId, builder.build())
+        } catch (_: Exception) {
+            showEventNotification(title, subtitle)
+        }
+        return notifId
     }
 
     private fun showEventNotification(title: String, body: String) {

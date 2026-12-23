@@ -305,6 +305,40 @@ class SettingsPage extends StatelessWidget {
                 if (Platform.isAndroid) ...[
                   const Divider(),
                   SwitchListTile(
+                    title: const Text('收到文件前在通知栏询问'),
+                    subtitle: const Text('电脑复制或发送文件时先询问，点击接收再下载'),
+                    value: s.confirmBeforeReceiveFile,
+                    onChanged: (v) => controller.updateSettings(
+                      s.copyWith(confirmBeforeReceiveFile: v),
+                    ),
+                  ),
+                  const Divider(),
+                  ListTile(
+                    leading: Icon(
+                      controller.isImageReceiveMuted
+                          ? Icons.notifications_paused_rounded
+                          : Icons.notifications_active_outlined,
+                      color: controller.isImageReceiveMuted
+                          ? c.warning
+                          : c.textSecondary,
+                    ),
+                    title: const Text('电脑截图免打扰'),
+                    subtitle: Text(
+                      controller.isImageReceiveMuted
+                          ? _formatMuteUntil(s.imageMuteUntilMs)
+                          : '正常接收电脑截图（点此可暂停 10/30/60 分钟或一天）',
+                    ),
+                    trailing: controller.isImageReceiveMuted
+                        ? GlassButton(
+                            label: '取消限制',
+                            compact: true,
+                            onTap: controller.clearImageReceiveMute,
+                          )
+                        : const QuietBadge(text: '开启中'),
+                    onTap: () => _pickImageMute(context),
+                  ),
+                  const Divider(),
+                  SwitchListTile(
                     title: const Text('后台常驻接收服务'),
                     subtitle: const Text('通知栏挂起防杀后台，点击通知即可推送剪贴板'),
                     value: s.keepAliveInBackground,
@@ -352,6 +386,89 @@ class SettingsPage extends StatelessWidget {
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  String _formatMuteUntil(int untilMs) {
+    final now = DateTime.now();
+    final target = DateTime.fromMillisecondsSinceEpoch(untilMs);
+    final diff = target.difference(now);
+    final hm =
+        '${target.hour.toString().padLeft(2, '0')}:${target.minute.toString().padLeft(2, '0')}';
+    final dayPrefix = target.day == now.day ? '' : '明日 ';
+    if (diff.inMinutes < 1) return '即将恢复接收（$dayPrefix$hm）';
+    if (diff.inHours >= 1) {
+      return '还剩 ${diff.inHours} 小时 · $dayPrefix$hm 自动恢复';
+    }
+    return '还剩 ${diff.inMinutes} 分钟 · $dayPrefix$hm 自动恢复';
+  }
+
+  Future<void> _pickImageMute(BuildContext context) async {
+    final c = AppColors.of(context);
+    final isMuted = controller.isImageReceiveMuted;
+    const options = [
+      ('10 分钟', Duration(minutes: 10)),
+      ('30 分钟', Duration(minutes: 30)),
+      ('60 分钟', Duration(minutes: 60)),
+      ('一天 (24h)', Duration(hours: 24)),
+    ];
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(14, 0, 14, 20),
+        child: GlassCard(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '暂停接收电脑截图',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: c.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '期间不会接收电脑截图，可随时在此或「剪贴板」页取消限制',
+                style: TextStyle(fontSize: 12, color: c.textSecondary),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: options.map((opt) {
+                  return PillToggle(
+                    label: opt.$1,
+                    selected: false,
+                    onChanged: (_) async {
+                      await controller.muteImageReceiveFor(opt.$2);
+                      if (ctx.mounted) Navigator.pop(ctx);
+                    },
+                  );
+                }).toList(),
+              ),
+              if (isMuted) ...[
+                const SizedBox(height: 14),
+                const Divider(),
+                const SizedBox(height: 8),
+                GlassButton(
+                  label: '立即恢复接收电脑截图',
+                  icon: Icons.notifications_active_outlined,
+                  compact: true,
+                  onTap: () async {
+                    await controller.clearImageReceiveMute();
+                    if (ctx.mounted) Navigator.pop(ctx);
+                  },
+                ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }

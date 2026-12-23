@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:linkdrop/models/clipboard_item.dart';
 import 'package:linkdrop/models/device.dart';
+import 'package:linkdrop/models/transfer_record.dart';
 import 'package:linkdrop/services/linkdrop_client.dart';
 import 'package:linkdrop/services/linkdrop_server.dart';
 import 'package:linkdrop/services/rich_clipboard_service.dart';
@@ -99,6 +100,8 @@ Future<void> main(List<String> args) async {
   }
 
   final client = LinkDropClient();
+  late final LinkDropServer server;
+  var boundPort = port;
   final receivedFiles = <Map<String, dynamic>>[];
   final clipboardHistory = <Map<String, dynamic>>[];
   final richClip = RichClipboardService();
@@ -259,7 +262,11 @@ Future<void> main(List<String> args) async {
           mimeType: snap.imageMimeType,
           clipKind: 'clipboard_image',
         );
-        if (res.ok) {
+        if (res.ok && res.ignoredReason == 'image_muted') {
+          stdout.writeln(
+            '[CLIPBOARD IMAGE SKIP] ${target.name} 当前已暂停接收截图（免打扰中）',
+          );
+        } else if (res.ok) {
           ok++;
         } else {
           lastErr = '${target.name}: ${res.error}';
@@ -330,10 +337,41 @@ Future<void> main(List<String> args) async {
     String? lastErr;
     for (final file in allowed) {
       final fileName = p.basename(file.path);
+      final fileSize = await file.length();
       final mime = _guessMimeType(file.path);
+      final offerId = server.registerOutgoingOffer(
+        filePath: file.path,
+        fileName: fileName,
+        mimeType: mime,
+      );
       var sentTo = 0;
       await Future.wait(
         targets.map((target) async {
+          if (preferredIp != '127.0.0.1') {
+            final offer = IncomingFileOffer(
+              offerId: offerId,
+              senderId: deviceId,
+              senderName: name,
+              senderHost: preferredIp,
+              senderPort: boundPort,
+              senderToken: token,
+              fileName: fileName,
+              fileSize: fileSize,
+              mimeType: mime,
+              clipKind: 'clipboard_file',
+              timestampMs: DateTime.now().millisecondsSinceEpoch,
+            );
+            final offerRes =
+                await client.sendFileOffer(target: target, offer: offer);
+            if (offerRes.ok) {
+              sentTo++;
+              return;
+            }
+            if (!offerRes.unsupported) {
+              lastErr = '${target.name}: ${offerRes.error}';
+              return;
+            }
+          }
           final res = await client.sendFile(
             target: target,
             senderId: deviceId,
@@ -379,7 +417,7 @@ Future<void> main(List<String> args) async {
     };
   }
 
-  final server = LinkDropServer(
+  server = LinkDropServer(
     configProvider: () => LinkDropServerConfig(
       deviceId: deviceId,
       deviceName: name,
@@ -521,7 +559,6 @@ Future<void> main(List<String> args) async {
         headers: {'content-type': 'application/json; charset=utf-8'},
       );
 
-  var boundPort = port;
   String buildPairUri() => PeerDevice.buildPairingUri(
         id: deviceId,
         name: name,
