@@ -133,9 +133,35 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableHighRefreshRate()
         KeepAliveService.ensureChannels(this)
         requestNotificationPermissionIfNeeded()
         handleIncomingIntent(intent)
+    }
+
+    private fun enableHighRefreshRate() {
+        try {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return
+            val currentDisplay = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val active = currentDisplay.mode
+            val best = currentDisplay.supportedModes
+                .filter {
+                    it.physicalWidth == active.physicalWidth &&
+                        it.physicalHeight == active.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate } ?: return
+            if (best.refreshRate > active.refreshRate + 0.5f) {
+                val attrs = window.attributes
+                attrs.preferredDisplayModeId = best.modeId
+                window.attributes = attrs
+            }
+        } catch (_: Exception) {
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -575,12 +601,62 @@ class MainActivity : FlutterActivity() {
                         result.success(ok)
                     }
                 }
+                "deleteSavedFileNative" -> {
+                    val pathOrUri = call.argument<String>("pathOrUri") ?: ""
+                    val previewPath = call.argument<String>("previewPath")
+                    if (pathOrUri.isEmpty() && previewPath.isNullOrEmpty()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    ioExecutor.execute {
+                        val ok = deleteSavedFile(pathOrUri, previewPath)
+                        mainHandler.post { result.success(ok) }
+                    }
+                }
                 "closeToPreviousApp" -> {
                     moveTaskToBack(true)
                     result.success(null)
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    private fun deleteSavedFile(pathOrUri: String, previewPath: String?): Boolean {
+        return try {
+            if (pathOrUri.startsWith("content://media/") && pathOrUri.contains("/images/")) {
+                return TempImageManager.deleteImage(this, pathOrUri, previewPath, forceManual = true)
+            }
+            var deleted = false
+            if (pathOrUri.startsWith("content://")) {
+                val uri = Uri.parse(pathOrUri)
+                deleted = try {
+                    if (DocumentsContract.isDocumentUri(this, uri)) {
+                        DocumentsContract.deleteDocument(contentResolver, uri)
+                    } else {
+                        contentResolver.delete(uri, null, null) > 0
+                    }
+                } catch (_: Exception) {
+                    try {
+                        contentResolver.delete(uri, null, null) > 0
+                    } catch (_: Exception) {
+                        false
+                    }
+                }
+            } else if (pathOrUri.isNotEmpty()) {
+                val f = File(pathOrUri)
+                deleted = !f.exists() || f.delete()
+            }
+            if (!previewPath.isNullOrEmpty()) {
+                try {
+                    val pf = File(previewPath)
+                    if (pf.exists()) pf.delete()
+                } catch (_: Exception) {
+                }
+            }
+            deleted
+        } catch (_: Exception) {
+            false
         }
     }
 

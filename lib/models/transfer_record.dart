@@ -1,6 +1,13 @@
 enum TransferDirection { sending, receiving }
 
-enum TransferStatus { pending, transferring, completed, failed, cancelled }
+enum TransferStatus {
+  pending,
+  transferring,
+  completed,
+  failed,
+  cancelled,
+  deleted,
+}
 
 class SharedIncomingFile {
   const SharedIncomingFile({
@@ -58,9 +65,25 @@ class TransferRecord {
   final int createdAtMs;
 
   double get progress {
-    if (status == TransferStatus.completed) return 1.0;
+    if (status == TransferStatus.completed || status == TransferStatus.deleted) {
+      return 1.0;
+    }
     if (totalBytes <= 0) return 0.0;
     return (transferredBytes / totalBytes).clamp(0.0, 1.0);
+  }
+
+  bool get isImageFile {
+    final lower = fileName.toLowerCase();
+    return lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.png') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.heic') ||
+        lower.endsWith('.heif') ||
+        lower.endsWith('.gif') ||
+        lower.endsWith('.bmp') ||
+        lower.endsWith('.dng') ||
+        lower.endsWith('.avif');
   }
 
   TransferRecord copyWith({

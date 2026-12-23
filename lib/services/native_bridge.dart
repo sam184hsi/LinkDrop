@@ -568,6 +568,27 @@ class NativeBridge {
     }
   }
 
+  /// Deletes a received file (`content://` MediaStore/SAF URI or local path) on Android.
+  Future<bool> deleteSavedFileNative({
+    required String pathOrUri,
+    String? previewPath,
+  }) async {
+    if (!Platform.isAndroid ||
+        (pathOrUri.isEmpty && (previewPath == null || previewPath.isEmpty))) {
+      return false;
+    }
+    try {
+      return await _channel.invokeMethod<bool>('deleteSavedFileNative', {
+            'pathOrUri': pathOrUri,
+            if (previewPath != null && previewPath.isNotEmpty)
+              'previewPath': previewPath,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Returns user to the previous app (e.g., WeChat / Gallery) after Quick Share.
   Future<void> closeToPreviousApp() async {
     if (!Platform.isAndroid) return;

@@ -78,6 +78,11 @@ class _ClipboardPageState extends State<ClipboardPage> {
     final isMuted = widget.controller.isImageReceiveMuted;
     final syncErr = widget.controller.lastSyncError;
 
+    final thumbCacheWidth =
+        (MediaQuery.sizeOf(context).width * MediaQuery.devicePixelRatioOf(context))
+            .round()
+            .clamp(360, 960);
+
     return Scaffold(
       appBar: AppBar(
         title: const Text('剪贴板'),
@@ -94,9 +99,14 @@ class _ClipboardPageState extends State<ClipboardPage> {
             ),
         ],
       ),
-      body: ListView(
-        padding: const EdgeInsets.fromLTRB(18, 6, 18, 112),
-        children: [
+      body: CustomScrollView(
+        slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(18, 6, 18, 0),
+            sliver: SliverToBoxAdapter(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
           if (syncErr != null) ...[
             GlassCard(
               padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
@@ -485,20 +495,45 @@ class _ClipboardPageState extends State<ClipboardPage> {
           const SizedBox(height: 22),
           SectionHeading(
             '同步记录',
-            trailing: QuietBadge(text: '${history.length}'),
+            trailing: Text(
+              '左滑可删除 · ${history.length}',
+              style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+            ),
+          ),
+                ],
+              ),
+            ),
           ),
           if (history.isEmpty)
-            GlassCard(
-              padding: const EdgeInsets.symmetric(vertical: 28),
-              child: Center(
-                child: Text(
-                  '暂无同步记录',
-                  style: TextStyle(color: c.textSecondary),
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(18, 0, 18, 112),
+              sliver: SliverToBoxAdapter(
+                child: GlassCard(
+                  padding: const EdgeInsets.symmetric(vertical: 28),
+                  child: Center(
+                    child: Text(
+                      '暂无同步记录',
+                      style: TextStyle(color: c.textSecondary),
+                    ),
+                  ),
                 ),
               ),
             )
           else
-            ...history.map((item) => _buildHistoryCard(context, c, item)),
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(18, 0, 18, 112),
+              sliver: SliverList.builder(
+                itemCount: history.length,
+                itemBuilder: (context, index) => RepaintBoundary(
+                  child: _buildHistoryCard(
+                    context,
+                    c,
+                    history[index],
+                    thumbCacheWidth,
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -581,18 +616,35 @@ class _ClipboardPageState extends State<ClipboardPage> {
     }
   }
 
+  Future<void> _deleteHistoryItem(
+    BuildContext context,
+    ClipboardEntry item,
+  ) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final deletedFile = await widget.controller.deleteClipboardEntry(item);
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(
+          item.isImage
+              ? '已删除截图'
+              : (deletedFile ? '已删除本地文件与记录' : '已删除记录'),
+        ),
+      ),
+    );
+  }
+
   Widget _buildHistoryCard(
     BuildContext context,
     AppColors c,
     ClipboardEntry item,
+    int thumbCacheWidth,
   ) {
     final dt = DateTime.fromMillisecondsSinceEpoch(item.timestampMs);
     final timeStr =
         '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}:${dt.second.toString().padLeft(2, '0')}';
     final tint = item.isIncoming ? c.online : c.accent;
     final imgPath = item.localImagePath;
-    final hasImageFile =
-        item.isImage && imgPath != null && File(imgPath).existsSync();
+    final hasImageFile = item.isImage && imgPath != null && imgPath.isNotEmpty;
     final canOpenFile =
         item.isFile && AppController.isOpenableSavedPath(item.savedPath);
     final canOpenImage = hasImageFile &&
@@ -616,60 +668,98 @@ class _ClipboardPageState extends State<ClipboardPage> {
                 ? Icons.south_west_rounded
                 : Icons.north_east_rounded));
 
-    return GlassCard(
-      radius: 18,
-      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
-      margin: const EdgeInsets.only(bottom: 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Dismissible(
+        key: ValueKey('clip-${item.id}'),
+        direction: DismissDirection.endToStart,
+        onDismissed: (_) => _deleteHistoryItem(context, item),
+        background: Container(
+          alignment: Alignment.centerRight,
+          padding: const EdgeInsets.only(right: 22),
+          decoration: BoxDecoration(
+            color: c.danger.withValues(alpha: 0.16),
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(
+              color: c.danger.withValues(alpha: 0.35),
+              width: 0.9,
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              Container(
-                width: 32,
-                height: 32,
-                decoration: BoxDecoration(
-                  color: tint.withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(10),
-                ),
-                child: Icon(
-                  leadingIcon,
-                  size: 16,
-                  color: tint,
+              Icon(Icons.delete_outline_rounded, size: 19, color: c.danger),
+              const SizedBox(width: 6),
+              Text(
+                item.isImage
+                    ? '删除截图'
+                    : (item.isIncoming && item.isFile ? '删除文件' : '删除记录'),
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.w600,
+                  color: c.danger,
                 ),
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (hasImageFile) ...[
-                      GestureDetector(
-                        onTap: () => _showImagePreview(context, item, imgPath),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(12),
-                          child: Container(
-                            decoration: BoxDecoration(
-                              border: Border.all(color: c.border),
+            ],
+          ),
+        ),
+        child: GlassCard(
+          radius: 18,
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    width: 32,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      color: tint.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Icon(
+                      leadingIcon,
+                      size: 16,
+                      color: tint,
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (hasImageFile) ...[
+                          GestureDetector(
+                            onTap: () =>
+                                _showImagePreview(context, item, imgPath),
+                            child: ClipRRect(
                               borderRadius: BorderRadius.circular(12),
-                            ),
-                            child: Image.file(
-                              File(imgPath),
-                              height: 140,
-                              width: double.infinity,
-                              fit: BoxFit.cover,
-                              errorBuilder: (_, _, _) => Padding(
-                                padding: const EdgeInsets.all(12),
-                                child: Text(
-                                  item.fileName ?? item.text,
-                                  style: TextStyle(color: c.textSecondary),
+                              child: Container(
+                                decoration: BoxDecoration(
+                                  border: Border.all(color: c.border),
+                                  borderRadius: BorderRadius.circular(12),
+                                ),
+                                child: Image.file(
+                                  File(imgPath),
+                                  height: 140,
+                                  width: double.infinity,
+                                  fit: BoxFit.cover,
+                                  cacheWidth: thumbCacheWidth,
+                                  filterQuality: FilterQuality.medium,
+                                  gaplessPlayback: true,
+                                  errorBuilder: (_, _, _) => Padding(
+                                    padding: const EdgeInsets.all(12),
+                                    child: Text(
+                                      item.fileName ?? item.text,
+                                      style: TextStyle(color: c.textSecondary),
+                                    ),
+                                  ),
                                 ),
                               ),
                             ),
                           ),
-                        ),
-                      ),
                       const SizedBox(height: 6),
                       Text(
                         item.fileName ?? item.text,
@@ -850,14 +940,7 @@ class _ClipboardPageState extends State<ClipboardPage> {
                     icon: Icons.delete_outline_rounded,
                     label: '删除',
                     danger: true,
-                    onTap: () async {
-                      await widget.controller.deleteClipboardEntry(item);
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          const SnackBar(content: Text('已删除截图')),
-                        );
-                      }
-                    },
+                    onTap: () => _deleteHistoryItem(context, item),
                   ),
                 ] else if (item.isFile) ...[
                   if (canOpenFile)
@@ -901,6 +984,12 @@ class _ClipboardPageState extends State<ClipboardPage> {
                     onTap: () =>
                         _copyHistoryItem(context, item, imgPath, hasImageFile),
                   ),
+                  _CardActionChip(
+                    icon: Icons.delete_outline_rounded,
+                    label: '删除',
+                    danger: true,
+                    onTap: () => _deleteHistoryItem(context, item),
+                  ),
                 ] else ...[
                   _CardActionChip(
                     icon: Icons.copy_rounded,
@@ -909,12 +998,20 @@ class _ClipboardPageState extends State<ClipboardPage> {
                     onTap: () =>
                         _copyHistoryItem(context, item, imgPath, hasImageFile),
                   ),
+                  _CardActionChip(
+                    icon: Icons.delete_outline_rounded,
+                    label: '删除',
+                    danger: true,
+                    onTap: () => _deleteHistoryItem(context, item),
+                  ),
                 ],
               ],
             ),
           ),
         ],
       ),
+    ),
+    ),
     );
   }
 
@@ -949,6 +1046,7 @@ class _ClipboardPageState extends State<ClipboardPage> {
       builder: (ctx) => Padding(
         padding: const EdgeInsets.fromLTRB(14, 0, 14, 20),
         child: GlassCard(
+          enableBlur: true,
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1025,6 +1123,7 @@ class _ClipboardPageState extends State<ClipboardPage> {
       builder: (ctx) => Padding(
         padding: const EdgeInsets.fromLTRB(14, 0, 14, 20),
         child: GlassCard(
+          enableBlur: true,
           padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1108,6 +1207,7 @@ class _ClipboardPageState extends State<ClipboardPage> {
         backgroundColor: Colors.transparent,
         insetPadding: const EdgeInsets.all(18),
         child: GlassCard(
+          enableBlur: true,
           padding: const EdgeInsets.all(12),
           child: Column(
             mainAxisSize: MainAxisSize.min,

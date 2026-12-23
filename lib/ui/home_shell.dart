@@ -86,51 +86,23 @@ class _HomeShellState extends State<HomeShell> {
           ];
 
           final isWide = MediaQuery.sizeOf(context).width >= 740;
+          final bodyStack = IndexedStack(
+            index: _selectedIndex,
+            children: pages,
+          );
           if (isWide) {
             return _DesktopShell(
               controller: widget.controller,
               selectedIndex: _selectedIndex,
               destinations: _destinations,
               onSelected: (i) => setState(() => _selectedIndex = i),
-              content: AnimatedSwitcher(
-                duration: const Duration(milliseconds: 200),
-                switchInCurve: Curves.easeOutCubic,
-                transitionBuilder: (child, anim) {
-                  return FadeTransition(
-                    opacity: anim,
-                    child: SlideTransition(
-                      position: Tween<Offset>(
-                        begin: const Offset(0, 0.015),
-                        end: Offset.zero,
-                      ).animate(anim),
-                      child: child,
-                    ),
-                  );
-                },
-                child: pages[_selectedIndex],
-              ),
+              content: bodyStack,
             );
           }
 
           return Scaffold(
             extendBody: true,
-            body: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 200),
-              switchInCurve: Curves.easeOutCubic,
-              transitionBuilder: (child, anim) {
-                return FadeTransition(
-                  opacity: anim,
-                  child: SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(0, 0.02),
-                      end: Offset.zero,
-                    ).animate(anim),
-                    child: child,
-                  ),
-                );
-              },
-              child: pages[_selectedIndex],
-            ),
+            body: bodyStack,
             bottomNavigationBar: FloatingGlassDock(
               selectedIndex: _selectedIndex,
               items: _destinations,

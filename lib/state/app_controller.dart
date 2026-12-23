@@ -349,8 +349,9 @@ class AppController extends ChangeNotifier {
             (e.savedPath != null && refSet.contains(e.savedPath)) ||
             (e.localImagePath != null && refSet.contains(e.localImagePath)),
       );
+      final transfersUpdated = _markTransfersDeletedByRefs(refSet);
       unawaited(_refreshTempImageCount());
-      if (_clipboardHistory.length != before) {
+      if (_clipboardHistory.length != before || transfersUpdated) {
         notifyListeners();
       }
     });
@@ -1262,22 +1263,132 @@ class AppController extends ChangeNotifier {
     return res.ok;
   }
 
-  Future<bool> deleteClipboardEntry(ClipboardEntry item) async {
-    if (Platform.isAndroid && item.isImage) {
-      await _nativeBridge.deleteTempImageNative(
-        mediaUri: item.savedPath,
-        imagePath: item.localImagePath,
-      );
-    } else if (item.localImagePath != null) {
-      try {
-        final f = File(item.localImagePath!);
-        if (await f.exists()) await f.delete();
-      } catch (_) {}
+  bool _markTransfersDeletedByRefs(Set<String> refSet) {
+    if (refSet.isEmpty) return false;
+    var changed = false;
+    for (var i = 0; i < _transfers.length; i++) {
+      final t = _transfers[i];
+      if (t.status == TransferStatus.deleted) continue;
+      if (t.direction != TransferDirection.receiving) continue;
+      if (t.savedPath != null && refSet.contains(t.savedPath)) {
+        _transfers[i] = t.copyWith(status: TransferStatus.deleted);
+        changed = true;
+      }
     }
+    return changed;
+  }
+
+  /// Exposed for unit tests to verify deleted-transfer state synchronization.
+  void seedTransferForTest(TransferRecord record) {
+    _transfers.insert(0, record);
+  }
+
+  bool markTransfersDeletedForTest(Iterable<String> refs) {
+    return _markTransfersDeletedByRefs(refs.toSet());
+  }
+
+  Future<bool> deleteTransferRecord(
+    TransferRecord record, {
+    bool deleteLocalFile = true,
+  }) async {
+    var deletedFile = false;
+    String? matchedPreviewPath;
+    if (record.direction == TransferDirection.receiving &&
+        record.savedPath != null &&
+        record.savedPath!.isNotEmpty) {
+      for (final e in _clipboardHistory) {
+        if (e.isIncoming && e.savedPath == record.savedPath) {
+          matchedPreviewPath ??= e.localImagePath;
+        }
+      }
+      _clipboardHistory.removeWhere(
+        (e) => e.isIncoming && e.savedPath == record.savedPath,
+      );
+    }
+
+    _transfers.removeWhere((t) => t.id == record.id);
+    notifyListeners();
+
+    final canDeleteLocal = deleteLocalFile &&
+        record.direction == TransferDirection.receiving &&
+        record.status != TransferStatus.deleted &&
+        isOpenableSavedPath(record.savedPath);
+    if (canDeleteLocal) {
+      final target = record.savedPath!.trim();
+      if (Platform.isAndroid) {
+        deletedFile = await _nativeBridge.deleteSavedFileNative(
+          pathOrUri: target,
+          previewPath: matchedPreviewPath,
+        );
+        unawaited(_refreshTempImageCount());
+      } else {
+        try {
+          final f = File(target);
+          if (await f.exists()) {
+            await f.delete();
+            deletedFile = true;
+          }
+        } catch (_) {}
+        if (matchedPreviewPath != null && matchedPreviewPath != target) {
+          try {
+            final pf = File(matchedPreviewPath);
+            if (await pf.exists()) await pf.delete();
+          } catch (_) {}
+        }
+      }
+    }
+    return deletedFile;
+  }
+
+  Future<bool> deleteClipboardEntry(ClipboardEntry item) async {
+    var deletedFile = false;
+    final refs = <String>{
+      if (item.savedPath != null && item.savedPath!.isNotEmpty) item.savedPath!,
+      if (item.localImagePath != null && item.localImagePath!.isNotEmpty)
+        item.localImagePath!,
+    };
+
+    if (item.isImage) {
+      if (Platform.isAndroid) {
+        deletedFile = await _nativeBridge.deleteTempImageNative(
+          mediaUri: item.savedPath,
+          imagePath: item.localImagePath,
+        );
+      } else if (item.isIncoming && item.localImagePath != null) {
+        try {
+          final f = File(item.localImagePath!);
+          if (await f.exists()) {
+            await f.delete();
+            deletedFile = true;
+          }
+        } catch (_) {}
+      }
+    } else if (item.isIncoming &&
+        item.isFile &&
+        isOpenableSavedPath(item.savedPath)) {
+      final target = item.savedPath!.trim();
+      if (Platform.isAndroid) {
+        deletedFile = await _nativeBridge.deleteSavedFileNative(
+          pathOrUri: target,
+        );
+      } else {
+        try {
+          final f = File(target);
+          if (await f.exists()) {
+            await f.delete();
+            deletedFile = true;
+          }
+        } catch (_) {}
+      }
+    }
+
     _clipboardHistory.removeWhere((e) => e.id == item.id);
+    if (item.isIncoming && (item.isImage || item.isFile)) {
+      _markTransfersDeletedByRefs(refs);
+    }
     unawaited(_refreshTempImageCount());
     notifyListeners();
-    return true;
+    return deletedFile;
   }
 
   Future<int> clearAllTempImages() async {
@@ -2324,7 +2435,8 @@ class AppController extends ChangeNotifier {
     _transfers.removeWhere(
       (t) =>
           t.status == TransferStatus.completed ||
-          t.status == TransferStatus.failed,
+          t.status == TransferStatus.failed ||
+          t.status == TransferStatus.deleted,
     );
     notifyListeners();
   }

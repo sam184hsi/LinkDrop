@@ -900,5 +900,91 @@ void main() {
       // ShotA still suppressed within 5-minute window even after shotB intervened.
       expect(ctrl.checkAndRecordAutoSendForTest(shotA, nowMs: 5400), isFalse);
     });
+
+    test('TransferRecord.isImageFile separates photos from regular files', () {
+      TransferRecord mk(String name) => TransferRecord(
+            id: name,
+            fileName: name,
+            peerName: 'Peer',
+            direction: TransferDirection.receiving,
+            totalBytes: 100,
+            createdAtMs: 1,
+          );
+      expect(mk('screenshot_123.png').isImageFile, isTrue);
+      expect(mk('MVIMG_20261223.JPG').isImageFile, isTrue);
+      expect(mk('photo.heic').isImageFile, isTrue);
+      expect(mk('report.pdf').isImageFile, isFalse);
+      expect(mk('archive.zip').isImageFile, isFalse);
+      expect(mk('config.yaml').isImageFile, isFalse);
+    });
+
+    test('deleted notification refs mark receiving TransferRecords as deleted & deleteTransferRecord removes received file safely', () async {
+      final dir = await Directory.systemTemp.createTemp('linkdrop_del_test_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final rxFile = File(p.join(dir.path, 'received.pdf'));
+      await rxFile.writeAsString('temp pdf');
+      final txFile = File(p.join(dir.path, 'my_original.pdf'));
+      await txFile.writeAsString('do not delete');
+
+      final ctrl = AppController();
+      const shotUri = 'content://media/external/images/media/9001';
+      ctrl.seedTransferForTest(
+        const TransferRecord(
+          id: 'tx-shot',
+          fileName: 'screenshot_1.png',
+          peerName: 'Linux PC',
+          direction: TransferDirection.receiving,
+          totalBytes: 1024,
+          status: TransferStatus.completed,
+          savedPath: shotUri,
+          createdAtMs: 1,
+        ),
+      );
+      ctrl.seedTransferForTest(
+        TransferRecord(
+          id: 'tx-rx-file',
+          fileName: 'received.pdf',
+          peerName: 'Linux PC',
+          direction: TransferDirection.receiving,
+          totalBytes: 8,
+          status: TransferStatus.completed,
+          savedPath: rxFile.path,
+          createdAtMs: 2,
+        ),
+      );
+      ctrl.seedTransferForTest(
+        TransferRecord(
+          id: 'tx-send-file',
+          fileName: 'my_original.pdf',
+          peerName: 'Phone',
+          direction: TransferDirection.sending,
+          totalBytes: 13,
+          status: TransferStatus.completed,
+          savedPath: txFile.path,
+          createdAtMs: 3,
+        ),
+      );
+
+      // 1. Notification / Gallery delete marks transfer record as deleted.
+      expect(ctrl.markTransfersDeletedForTest([shotUri]), isTrue);
+      final shotRec = ctrl.transfers.firstWhere((t) => t.id == 'tx-shot');
+      expect(shotRec.status, TransferStatus.deleted);
+
+      // 2. Swiping/deleting received file deletes local file and removes record.
+      final rxRec = ctrl.transfers.firstWhere((t) => t.id == 'tx-rx-file');
+      final deletedRx = await ctrl.deleteTransferRecord(rxRec);
+      expect(deletedRx, isTrue);
+      expect(await rxFile.exists(), isFalse);
+      expect(ctrl.transfers.any((t) => t.id == 'tx-rx-file'), isFalse);
+
+      // 3. Swiping/deleting a SENDING record must NEVER delete the user's original file.
+      final txRec = ctrl.transfers.firstWhere((t) => t.id == 'tx-send-file');
+      final deletedTx = await ctrl.deleteTransferRecord(txRec);
+      expect(deletedTx, isFalse);
+      expect(await txFile.exists(), isTrue);
+      expect(ctrl.transfers.any((t) => t.id == 'tx-send-file'), isFalse);
+    });
   });
 }

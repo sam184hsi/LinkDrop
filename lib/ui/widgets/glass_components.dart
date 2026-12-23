@@ -65,7 +65,9 @@ class AmbientBackdrop extends StatelessWidget {
   }
 }
 
-/// Real frosted-glass container using BackdropFilter + concentric border radius + hairline rim.
+/// Translucent glass container with concentric border radius & hairline rim.
+/// Live GPU `BackdropFilter` is opt-in (`enableBlur: true`, used for floating
+/// chrome like the dock/dialogs) so scrolling lists stay locked at 120 FPS.
 class GlassCard extends StatelessWidget {
   const GlassCard({
     super.key,
@@ -73,6 +75,7 @@ class GlassCard extends StatelessWidget {
     this.padding = const EdgeInsets.all(16),
     this.radius = 22,
     this.blur = 22,
+    this.enableBlur = false,
     this.strong = false,
     this.tint,
     this.margin,
@@ -82,6 +85,7 @@ class GlassCard extends StatelessWidget {
   final EdgeInsetsGeometry padding;
   final double radius;
   final double blur;
+  final bool enableBlur;
   final bool strong;
   final Color? tint;
   final EdgeInsetsGeometry? margin;
@@ -91,21 +95,25 @@ class GlassCard extends StatelessWidget {
     final c = AppColors.of(context);
     final fill = tint ?? (strong ? c.glassStrongFill : c.glassFill);
 
-    Widget content = ClipRRect(
-      borderRadius: BorderRadius.circular(radius),
-      child: BackdropFilter(
-        filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-        child: Container(
-          padding: padding,
-          decoration: BoxDecoration(
-            color: fill,
-            borderRadius: BorderRadius.circular(radius),
-            border: Border.all(color: c.border, width: 0.9),
-          ),
-          child: child,
-        ),
+    final inner = Container(
+      padding: padding,
+      decoration: BoxDecoration(
+        color: fill,
+        borderRadius: BorderRadius.circular(radius),
+        border: Border.all(color: c.border, width: 0.9),
       ),
+      child: child,
     );
+
+    final Widget content = enableBlur && blur > 0
+        ? ClipRRect(
+            borderRadius: BorderRadius.circular(radius),
+            child: BackdropFilter(
+              filter: ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+              child: inner,
+            ),
+          )
+        : inner;
 
     return Container(
       margin: margin,
@@ -548,7 +556,8 @@ class FloatingGlassDock extends StatelessWidget {
         padding: const EdgeInsets.fromLTRB(20, 0, 20, 12),
         child: GlassCard(
           radius: 30,
-          blur: 28,
+          blur: 24,
+          enableBlur: true,
           strong: true,
           padding: const EdgeInsets.all(6),
           child: SizedBox(
