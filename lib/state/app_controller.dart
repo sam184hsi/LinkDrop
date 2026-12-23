@@ -8,6 +8,7 @@ import '../models/clipboard_item.dart';
 import '../models/device.dart';
 import '../models/transfer_record.dart';
 import '../services/clipboard_sync_service.dart';
+import '../services/console_security.dart';
 import '../services/linkdrop_client.dart';
 import '../services/linkdrop_server.dart';
 import '../services/native_bridge.dart';
@@ -204,6 +205,7 @@ class AppController extends ChangeNotifier {
         );
       },
       permissionLookup: _lookupPermissions,
+      peerPermissionLookup: _lookupPermissionsWithHost,
       onFileProgress: _handleIncomingFileProgress,
       onFileCompleted: _handleIncomingFileCompleted,
       onFileOfferReceived: _handleIncomingFileOffer,
@@ -352,7 +354,43 @@ class AppController extends ChangeNotifier {
   }
 
   DevicePermissions _lookupPermissions(String senderId) {
-    if (senderId.isEmpty) {
+    return _lookupPermissionsWithHost(senderId, '');
+  }
+
+  /// Resolves inbound permissions using BOTH the authenticated transport remote IP
+  /// (cannot be spoofed over TCP/Tailscale) and declared senderId. If multiple
+  /// paired entries match, takes their strict intersection so a blocked device
+  /// cannot bypass permissions by spoofing a new senderId.
+  DevicePermissions _lookupPermissionsWithHost(
+    String senderId,
+    String remoteHost,
+  ) {
+    final normalizedHost = LinkDropSecurity.normalizeRemoteHost(remoteHost);
+    final matches = _devices.where((d) {
+      final hostMatch = normalizedHost.isNotEmpty && d.host == normalizedHost;
+      final idMatch = senderId.isNotEmpty && d.id == senderId;
+      return hostMatch || idMatch;
+    }).toList();
+
+    if (matches.isNotEmpty) {
+      return matches.fold<DevicePermissions>(
+        matches.first.permissions,
+        (acc, d) => DevicePermissions(
+          allowReceiveFiles:
+              acc.allowReceiveFiles && d.permissions.allowReceiveFiles,
+          autoAcceptFiles:
+              acc.autoAcceptFiles && d.permissions.autoAcceptFiles,
+          sendClipboard: acc.sendClipboard && d.permissions.sendClipboard,
+          receiveClipboard:
+              acc.receiveClipboard && d.permissions.receiveClipboard,
+        ),
+      );
+    }
+
+    // Before any device is paired (or for local loopback testing), allow inbound
+    // requests authorized by token. Once devices are paired, reject unknown
+    // unpaired peers until they pair first.
+    if (_devices.isEmpty || LinkDropSecurity.isLoopbackAddress(normalizedHost)) {
       return const DevicePermissions(
         allowReceiveFiles: true,
         autoAcceptFiles: true,
@@ -360,15 +398,11 @@ class AppController extends ChangeNotifier {
         receiveClipboard: true,
       );
     }
-    for (final d in _devices) {
-      if (d.id == senderId) return d.permissions;
-    }
-    // Authorized by token, unknown device ID -> allow files & clipboard per global settings.
     return const DevicePermissions(
-      allowReceiveFiles: true,
-      autoAcceptFiles: true,
+      allowReceiveFiles: false,
+      autoAcceptFiles: false,
       sendClipboard: false,
-      receiveClipboard: true,
+      receiveClipboard: false,
     );
   }
 
@@ -481,7 +515,12 @@ class AppController extends ChangeNotifier {
     );
     final next = [..._devices];
     if (idx >= 0) {
-      next[idx] = normalized;
+      // Preserve user-configured permissions & favorite status on re-pair so a
+      // remote device cannot reset its own restrictions via /api/v1/pair.
+      next[idx] = normalized.copyWith(
+        permissions: _devices[idx].permissions,
+        isFavorite: _devices[idx].isFavorite,
+      );
     } else {
       next.add(normalized);
     }

@@ -13,6 +13,7 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import '../models/clipboard_item.dart';
 import '../models/device.dart';
 import '../models/transfer_record.dart';
+import 'console_security.dart';
 
 typedef FilePersistHook = Future<String?> Function({
   required String tempFilePath,
@@ -46,6 +47,10 @@ typedef FileCompletedCallback = FutureOr<void> Function({
 });
 
 typedef SenderPermissionLookup = DevicePermissions Function(String senderId);
+typedef PeerPermissionLookup = DevicePermissions Function(
+  String senderId,
+  String remoteHost,
+);
 
 class LinkDropServerConfig {
   const LinkDropServerConfig({
@@ -92,6 +97,7 @@ class LinkDropServer {
   LinkDropServer({
     required this.configProvider,
     required this.permissionLookup,
+    this.peerPermissionLookup,
     this.onFileProgress,
     this.onFileCompleted,
     this.onFileOfferReceived,
@@ -102,6 +108,7 @@ class LinkDropServer {
 
   final LinkDropServerConfig Function() configProvider;
   final SenderPermissionLookup permissionLookup;
+  final PeerPermissionLookup? peerPermissionLookup;
   final FileProgressCallback? onFileProgress;
   final FileCompletedCallback? onFileCompleted;
   final FutureOr<void> Function(IncomingFileOffer offer)? onFileOfferReceived;
@@ -180,9 +187,10 @@ class LinkDropServer {
       ..post('/api/v1/clipboard', _handleClipboard)
       ..get('/api/v1/ws', _handleWebSocket);
 
-    return const Pipeline()
-        .addMiddleware(_corsMiddleware)
-        .addHandler(router.call);
+    // Do NOT attach wildcard CORS (`Access-Control-Allow-Origin: *`): all LinkDrop
+    // clients are native HTTP clients, and disabling cross-origin browser access
+    // prevents arbitrary websites from probing or interacting with local endpoints.
+    return router.call;
   }
 
   Future<int> start({
@@ -230,26 +238,21 @@ class LinkDropServer {
     }
   }
 
-  Middleware get _corsMiddleware {
-    return (Handler innerHandler) {
-      return (Request request) async {
-        if (request.method == 'OPTIONS') {
-          return Response.ok('', headers: _corsHeaders);
-        }
-        final response = await innerHandler(request);
-        return response.change(headers: _corsHeaders);
-      };
-    };
+  String _remoteHost(Request request) {
+    final connInfo =
+        request.context['shelf.io.connection_info'] as HttpConnectionInfo?;
+    return LinkDropSecurity.normalizeRemoteHost(
+      connInfo?.remoteAddress.address ?? '',
+    );
   }
 
-  static const _corsHeaders = {
-    'Access-Control-Allow-Origin': '*',
-    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers':
-        'Origin, Content-Type, X-LinkDrop-Token, X-LinkDrop-Sender-Id, '
-            'X-LinkDrop-Sender-Name, X-LinkDrop-File-Name, '
-            'X-LinkDrop-File-Size, X-LinkDrop-Mime-Type, X-LinkDrop-Clip-Kind',
-  };
+  DevicePermissions _resolvePermissions(Request request, String senderId) {
+    final remoteHost = _remoteHost(request);
+    if (peerPermissionLookup != null) {
+      return peerPermissionLookup!(senderId, remoteHost);
+    }
+    return permissionLookup(senderId);
+  }
 
   bool _isAuthorized(Request request) {
     final cfg = configProvider();
@@ -257,7 +260,7 @@ class LinkDropServer {
     final headerToken = request.headers['x-linkdrop-token']?.trim() ??
         request.url.queryParameters['token']?.trim() ??
         '';
-    return headerToken == cfg.token;
+    return LinkDropSecurity.constantTimeEquals(headerToken, cfg.token);
   }
 
   Response _jsonResponse(int statusCode, Map<String, dynamic> body) {
@@ -348,7 +351,7 @@ class LinkDropServer {
     if (offer.senderId == cfg.deviceId) {
       return _jsonResponse(200, {'ok': true, 'ignored': 'self-origin'});
     }
-    final perms = permissionLookup(offer.senderId);
+    final perms = _resolvePermissions(request, offer.senderId);
     if (!cfg.globalAcceptFiles || !perms.allowReceiveFiles) {
       return _jsonResponse(403, {
         'ok': false,
@@ -407,7 +410,7 @@ class LinkDropServer {
       }
     }();
 
-    final perms = permissionLookup(senderId);
+    final perms = _resolvePermissions(request, senderId);
     if (!cfg.globalAcceptFiles || !perms.allowReceiveFiles) {
       return _jsonResponse(403, {
         'ok': false,
@@ -595,7 +598,7 @@ class LinkDropServer {
       return _jsonResponse(200, {'ok': true, 'ignored': 'self-origin'});
     }
 
-    final perms = permissionLookup(entry.originDeviceId);
+    final perms = _resolvePermissions(request, entry.originDeviceId);
     if (!cfg.globalAcceptClipboard || !perms.receiveClipboard) {
       return _jsonResponse(403, {
         'ok': false,
@@ -626,7 +629,7 @@ class LinkDropServer {
                 parsed['payload'] as Map<String, dynamic>,
                 isIncoming: true,
               );
-              final perms = permissionLookup(entry.originDeviceId);
+              final perms = _resolvePermissions(request, entry.originDeviceId);
               if (entry.originDeviceId != cfg.deviceId &&
                   cfg.globalAcceptClipboard &&
                   perms.receiveClipboard) {

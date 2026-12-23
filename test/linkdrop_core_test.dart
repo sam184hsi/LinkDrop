@@ -7,6 +7,7 @@ import 'package:linkdrop/models/clipboard_item.dart';
 import 'package:linkdrop/models/device.dart';
 import 'package:linkdrop/models/transfer_record.dart';
 import 'package:linkdrop/services/clipboard_sync_service.dart';
+import 'package:linkdrop/services/console_security.dart';
 import 'package:linkdrop/services/linkdrop_client.dart';
 import 'package:linkdrop/services/linkdrop_server.dart';
 import 'package:linkdrop/services/rich_clipboard_service.dart';
@@ -467,6 +468,7 @@ void main() {
       addTearDown(() {
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(SystemChannels.platform, null);
+        HttpOverrides.global = null;
       });
 
       final emitted = <String>[];
@@ -521,6 +523,154 @@ void main() {
       await f.writeAsString('anti-loop test payload');
       final expected = sha256.convert(await f.readAsBytes()).toString();
       expect(await RichClipboardService.computeFileSha256(f.path), expected);
+    });
+  });
+
+  group('Security hardening (Console CSRF/DNS-rebinding & CORS & Peer host binding)', () {
+    test('LinkDropSecurity.generateSecureToken & constantTimeEquals', () {
+      final t1 = LinkDropSecurity.generateSecureToken(length: 24);
+      final t2 = LinkDropSecurity.generateSecureToken(length: 24);
+      expect(t1.length, 24);
+      expect(t1, isNot(t2));
+      expect(LinkDropSecurity.constantTimeEquals(t1, t1), isTrue);
+      expect(LinkDropSecurity.constantTimeEquals(t1, t2), isFalse);
+      expect(LinkDropSecurity.constantTimeEquals('abc', 'abcd'), isFalse);
+    });
+
+    test('isSafeConsoleRequest blocks DNS rebinding, cross-origin CSRF, and remote IPs', () {
+      const secret = 'session-secret-token-123';
+      // Valid localhost request with matching Host, Origin, Sec-Fetch-Site, and token.
+      expect(
+        LinkDropSecurity.isSafeConsoleRequest(
+          remoteAddress: '127.0.0.1',
+          port: 53320,
+          hostHeader: '127.0.0.1:53320',
+          originHeader: 'http://127.0.0.1:53320',
+          secFetchSite: 'same-origin',
+          providedConsoleToken: secret,
+          expectedConsoleToken: secret,
+        ),
+        isTrue,
+      );
+      // Reject non-loopback remote IP.
+      expect(
+        LinkDropSecurity.isSafeConsoleRequest(
+          remoteAddress: '100.64.1.2',
+          port: 53320,
+          hostHeader: '127.0.0.1:53320',
+          providedConsoleToken: secret,
+          expectedConsoleToken: secret,
+        ),
+        isFalse,
+      );
+      // Reject DNS rebinding Host header.
+      expect(
+        LinkDropSecurity.isSafeConsoleRequest(
+          remoteAddress: '127.0.0.1',
+          port: 53320,
+          hostHeader: 'evil.example:53320',
+          providedConsoleToken: secret,
+          expectedConsoleToken: secret,
+        ),
+        isFalse,
+      );
+      // Reject malicious website Origin header.
+      expect(
+        LinkDropSecurity.isSafeConsoleRequest(
+          remoteAddress: '127.0.0.1',
+          port: 53320,
+          hostHeader: '127.0.0.1:53320',
+          originHeader: 'https://evil.example',
+          providedConsoleToken: secret,
+          expectedConsoleToken: secret,
+        ),
+        isFalse,
+      );
+      // Reject cross-site Sec-Fetch-Site.
+      expect(
+        LinkDropSecurity.isSafeConsoleRequest(
+          remoteAddress: '127.0.0.1',
+          port: 53320,
+          hostHeader: '127.0.0.1:53320',
+          secFetchSite: 'cross-site',
+          providedConsoleToken: secret,
+          expectedConsoleToken: secret,
+        ),
+        isFalse,
+      );
+      // Reject missing or wrong X-Console-Token.
+      expect(
+        LinkDropSecurity.isSafeConsoleRequest(
+          remoteAddress: '127.0.0.1',
+          port: 53320,
+          hostHeader: '127.0.0.1:53320',
+          originHeader: 'http://127.0.0.1:53320',
+          secFetchSite: 'same-origin',
+          providedConsoleToken: 'wrong-token',
+          expectedConsoleToken: secret,
+        ),
+        isFalse,
+      );
+    });
+
+    test('LinkDropServer omits wildcard CORS and binds permissions to remote host', () async {
+      final dir = await Directory.systemTemp.createTemp('linkdrop_sec_srv_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      final secServer = LinkDropServer(
+        configProvider: () => LinkDropServerConfig(
+          deviceId: 'sec-host',
+          deviceName: 'Sec Host',
+          platform: DevicePlatform.linux,
+          token: 'strong-secret-token-99',
+          saveDirectory: dir.path,
+          port: 0,
+        ),
+        permissionLookup: (_) => const DevicePermissions(),
+        peerPermissionLookup: (senderId, remoteHost) {
+          // Simulate blocking requests originating from 127.0.0.1 even if senderId is spoofed.
+          if (remoteHost == '127.0.0.1') {
+            return const DevicePermissions(
+              allowReceiveFiles: false,
+              receiveClipboard: false,
+            );
+          }
+          return const DevicePermissions();
+        },
+      );
+      final port = await secServer.start(bindAddress: '127.0.0.1', port: 0);
+      addTearDown(secServer.stop);
+
+      // 1. Verify Access-Control-Allow-Origin is NOT present on /api/v1/info.
+      final httpClient = HttpClient();
+      addTearDown(() => httpClient.close(force: true));
+      final req = await httpClient.getUrl(Uri.parse('http://127.0.0.1:$port/api/v1/info'));
+      final resp = await req.close();
+      await resp.drain<void>();
+      expect(resp.statusCode, 200);
+      expect(resp.headers.value('access-control-allow-origin'), isNull);
+
+      // 2. Verify blocked host cannot bypass clipboard block by spoofing a brand-new senderId.
+      final ldClient = LinkDropClient();
+      final res = await ldClient.sendClipboard(
+        target: PeerDevice(
+          id: 'sec-host',
+          name: 'Sec Host',
+          host: '127.0.0.1',
+          port: port,
+          token: 'strong-secret-token-99',
+        ),
+        entry: ClipboardEntry.create(
+          originDeviceId: 'brand-new-spoofed-id',
+          originDeviceName: 'Spoofer',
+          text: 'should be blocked',
+          isIncoming: false,
+        ),
+      );
+      expect(res.ok, isFalse);
+      expect(res.error, contains('disabled'));
     });
   });
 }

@@ -27,10 +27,15 @@ class KeepAliveService : Service() {
             val intent = Intent(context, KeepAliveService::class.java).apply {
                 putExtra(EXTRA_SUBTITLE, subtitle)
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                context.startForegroundService(intent)
-            } else {
-                context.startService(intent)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    context.startForegroundService(intent)
+                } else {
+                    context.startService(intent)
+                }
+            } catch (_: Exception) {
+                // On Android 15+, dataSync FGS may be blocked if daily 6h quota is exhausted
+                // or app is background-restricted; degrade gracefully instead of crashing.
             }
         }
 
@@ -81,16 +86,63 @@ class KeepAliveService : Service() {
         ensureChannels(this)
         val subtitle = intent?.getStringExtra(EXTRA_SUBTITLE) ?: "接收服务运行中 · 端口 53320"
         val notification = buildNotification(subtitle)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(
-                NOTIF_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(NOTIF_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(
+                    NOTIF_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIF_ID, notification)
+            }
+        } catch (_: Exception) {
+            stopSelf(startId)
+            return START_NOT_STICKY
         }
         return START_STICKY
+    }
+
+    /**
+     * Android 15 (API 35+) enforces a 6-hour/24h quota for FOREGROUND_SERVICE_TYPE_DATA_SYNC.
+     * Handling onTimeout cleanly prevents RemoteServiceException crashes and notifies the user
+     * so they can tap to resume background listening when needed.
+     */
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        try {
+            ensureChannels(this)
+            val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
+                (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            val pi = PendingIntent.getActivity(this, 102, openIntent, piFlags)
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, EVENTS_CHANNEL_ID)
+            } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+            }
+            val notif = builder
+                .setContentTitle("LinkDrop 后台保活已暂停")
+                .setContentText("已达 Android 15 每日 6 小时数据同步配额，点此打开应用重新恢复监听")
+                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+            nm.notify(NOTIF_ID + 1, notif)
+        } catch (_: Exception) {
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+        stopSelf(startId)
     }
 
     private fun buildNotification(subtitle: String): Notification {

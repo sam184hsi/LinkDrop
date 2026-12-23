@@ -49,3 +49,8 @@ app.*.map.json
 
 # Kotlin compiler sessions
 android/.kotlin/
+
+# Android release signing secrets
+android/key.properties
+android/app/*.jks
+android/app/*.keystore

@@ -31,11 +31,13 @@
 
 ### 1. 电脑端接收与发送（内置 Web 控制台 + 双向系统剪贴板）
 ```bash
-dart run bin/linkdrop_server.dart --port 53320 --token mylinkdrop
+# 首次运行自动生成高强度随机口令并保存在 ~/.linkdrop_cli_token（0600 权限）
+dart run bin/linkdrop_server.dart --port 53320
+# 如仅希望监听 Tailscale 网卡，可加 --bind tailscale
 ```
 启动后会同时：
 - 打印本机 `linkdrop://pair?...` 配对链接（手机端粘贴添加后自动触发**双向配对**，手机立即出现在电脑端）；
-- 在本机开启可视化控制台 **`http://127.0.0.1:53320/`**，可直接拖拽文件发往手机、收发剪贴板；
+- 在本机开启受 `Host` / `Origin` / `Sec-Fetch-Site` + 一次性会话 `X-Console-Token` 保护的可视化控制台 **`http://127.0.0.1:53320/`**，可直接拖拽文件发往手机、收发剪贴板；
 - 自动对接系统剪贴板（Linux / Windows / macOS）：手机推过来的文本直接 `Ctrl+V` 即可粘贴，电脑 `Ctrl+C` 自动推送到手机。
 
 ### 2. 构建 Android APK
@@ -44,6 +46,7 @@ flutter pub get
 flutter build apk --release
 # 产物位置：build/app/outputs/flutter-apk/app-release.apk
 ```
+> 正式自签名发布：在 `android/key.properties`（已被 `.gitignore` 忽略）中填写 `storeFile`、`storePassword`、`keyAlias`、`keyPassword` 后，release 构建会自动使用你的正式签名密钥；未提供该文件时自动回退 debug 签名以便开箱编译。
 
 ### 3. 构建 Linux 桌面端（Ubuntu/Debian）
 ```bash
@@ -72,3 +75,7 @@ flutter build windows --release
   ```bash
   sudo ufw allow in on tailscale0 to any port 53320 proto tcp
   ```
+
+## 安全说明 & 开源协议
+- **传输加密**：LinkDrop 协议本身为明文 HTTP，设计用于 **Tailscale（WireGuard 端到端加密）** 等可信私有虚拟内网；请勿在不受信任的公共 Wi-Fi 上裸跑非 Tailscale 地址。
+- **开源协议**：本项目基于 [MIT License](LICENSE) 开源。

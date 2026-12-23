@@ -32,11 +32,13 @@ A cross-platform peer-to-peer file and rich clipboard sync app built with **Flut
 
 ### 1. Desktop CLI + Local Web Console (Optional Alternative to GUI)
 ```bash
-dart run bin/linkdrop_server.dart --port 53320 --token mylinkdrop
+# Automatically generates a random high-entropy token saved to ~/.linkdrop_cli_token (chmod 600)
+dart run bin/linkdrop_server.dart --port 53320
+# To bind strictly to your Tailscale interface, pass --bind tailscale
 ```
 Once started, it:
 - Prints a `linkdrop://pair?...` pairing URI (pasting it on your phone triggers automatic **bidirectional pairing**);
-- Serves a local-only Web Console at **`http://127.0.0.1:53320/`** for drag-and-drop file transfer and clipboard management;
+- Serves a local-only Web Console at **`http://127.0.0.1:53320/`** protected by strict `Host` / `Origin` / `Sec-Fetch-Site` validation and a per-session `X-Console-Token` against CSRF and DNS rebinding;
 - Hooks directly into your OS clipboard (Linux / Windows / macOS) for bidirectional text, screenshot, and file sync.
 
 ### 2. Build Android APK
@@ -45,6 +47,7 @@ flutter pub get
 flutter build apk --release
 # Output: build/app/outputs/flutter-apk/app-release.apk
 ```
+> Formal release signing: create `android/key.properties` (git-ignored) with `storeFile`, `storePassword`, `keyAlias`, and `keyPassword`. Release builds automatically use it when present and fall back to debug signing otherwise.
 
 ### 3. Build Linux Desktop (Ubuntu / Debian)
 ```bash
@@ -81,3 +84,8 @@ Default listening port is **`TCP 53320`** (configurable in Settings):
   ```bash
   sudo ufw allow in on tailscale0 to any port 53320 proto tcp
   ```
+
+## Security & License
+
+- **Transport Security**: LinkDrop speaks plain HTTP and is intended for **Tailscale** (WireGuard end-to-end encrypted) or trusted private networks. Avoid sending sensitive data over untrusted public Wi-Fi outside Tailscale.
+- **License**: Released under the [MIT License](LICENSE).

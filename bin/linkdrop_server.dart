@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:linkdrop/models/clipboard_item.dart';
 import 'package:linkdrop/models/device.dart';
 import 'package:linkdrop/models/transfer_record.dart';
+import 'package:linkdrop/services/console_security.dart';
 import 'package:linkdrop/services/linkdrop_client.dart';
 import 'package:linkdrop/services/linkdrop_server.dart';
 import 'package:linkdrop/services/rich_clipboard_service.dart';
@@ -26,10 +27,11 @@ const int _maxAutoClipFileBytes = 50 * 1024 * 1024; // 50 MB
 /// - Hosts a local-only frosted-glass Web Console at http://127.0.0.1:53320/.
 ///
 /// Usage:
-///   dart run bin/linkdrop_server.dart [--port 53320] [--token mylinkdrop] [--dir ~/Downloads/LinkDrop] [--name MyPC]
+///   dart run bin/linkdrop_server.dart [--port 53320] [--token <secret>] [--bind 0.0.0.0|tailscale|<ip>] [--dir ~/Downloads/LinkDrop] [--name MyPC]
 Future<void> main(List<String> args) async {
   var port = 53320;
-  var token = 'mylinkdrop';
+  String? explicitToken;
+  var bindArg = '0.0.0.0';
   final home = Platform.environment['HOME'] ??
       Platform.environment['USERPROFILE'] ??
       '.';
@@ -41,7 +43,9 @@ Future<void> main(List<String> args) async {
     if (arg == '--port' && i + 1 < args.length) {
       port = int.tryParse(args[++i]) ?? port;
     } else if (arg == '--token' && i + 1 < args.length) {
-      token = args[++i];
+      explicitToken = args[++i];
+    } else if (arg == '--bind' && i + 1 < args.length) {
+      bindArg = args[++i].trim();
     } else if (arg == '--dir' && i + 1 < args.length) {
       saveDir = args[++i];
     } else if (arg == '--name' && i + 1 < args.length) {
@@ -49,8 +53,42 @@ Future<void> main(List<String> args) async {
     }
   }
 
+  // Never fall back to a hardcoded public default password. If --token is not
+  // provided, load or generate a cryptographically random persistent token.
+  final tokenFile = File(p.join(home, '.linkdrop_cli_token'));
+  late final String token;
+  if (explicitToken != null && explicitToken.trim().isNotEmpty) {
+    token = explicitToken.trim();
+    if (token.length < 10 || token.toLowerCase() == 'mylinkdrop') {
+      stderr.writeln(
+        '[安全警告] 当前 --token 过弱（建议使用至少 12 位随机口令，或省略 --token 让程序自动生成强随机口令）。',
+      );
+    }
+  } else if (await tokenFile.exists() &&
+      (await tokenFile.readAsString()).trim().isNotEmpty) {
+    token = (await tokenFile.readAsString()).trim();
+  } else {
+    token = LinkDropSecurity.generateSecureToken(length: 20);
+    try {
+      await tokenFile.writeAsString('$token\n');
+      if (!Platform.isWindows) {
+        await Process.run('chmod', ['600', tokenFile.path]);
+      }
+    } catch (_) {}
+  }
+
   final ips = await TailscaleDiscovery.detectLocalIps();
   final preferredIp = ips.isNotEmpty ? ips.first : '127.0.0.1';
+  var bindAddress = bindArg.isEmpty ? '0.0.0.0' : bindArg;
+  if (bindAddress.toLowerCase() == 'tailscale') {
+    final tsIp = ips.where(PeerDevice.isTailscaleIp).firstOrNull;
+    if (tsIp != null) {
+      bindAddress = tsIp;
+    } else {
+      stderr.writeln('[提示] 未检测到 Tailscale 100.x IP，已回退绑定 127.0.0.1。');
+      bindAddress = '127.0.0.1';
+    }
+  }
   final platform = Platform.isLinux
       ? DevicePlatform.linux
       : (Platform.isWindows
@@ -92,12 +130,43 @@ Future<void> main(List<String> args) async {
     await savePeers();
   }
 
-  DevicePermissions lookupPermissions(String senderId) {
-    for (final d in peers) {
-      if (d.id == senderId) return d.permissions;
+  DevicePermissions lookupPermissionsWithHost(
+    String senderId,
+    String remoteHost,
+  ) {
+    final normalizedHost = LinkDropSecurity.normalizeRemoteHost(remoteHost);
+    final matches = peers.where((d) {
+      final hostMatch = normalizedHost.isNotEmpty && d.host == normalizedHost;
+      final idMatch = senderId.isNotEmpty && d.id == senderId;
+      return hostMatch || idMatch;
+    }).toList();
+    if (matches.isNotEmpty) {
+      return matches.fold<DevicePermissions>(
+        matches.first.permissions,
+        (acc, d) => DevicePermissions(
+          allowReceiveFiles:
+              acc.allowReceiveFiles && d.permissions.allowReceiveFiles,
+          autoAcceptFiles:
+              acc.autoAcceptFiles && d.permissions.autoAcceptFiles,
+          sendClipboard: acc.sendClipboard && d.permissions.sendClipboard,
+          receiveClipboard:
+              acc.receiveClipboard && d.permissions.receiveClipboard,
+        ),
+      );
     }
-    return const DevicePermissions();
+    if (peers.isEmpty || LinkDropSecurity.isLoopbackAddress(normalizedHost)) {
+      return const DevicePermissions();
+    }
+    return const DevicePermissions(
+      allowReceiveFiles: false,
+      autoAcceptFiles: false,
+      sendClipboard: false,
+      receiveClipboard: false,
+    );
   }
+
+  DevicePermissions lookupPermissions(String senderId) =>
+      lookupPermissionsWithHost(senderId, '');
 
   final client = LinkDropClient();
   late final LinkDropServer server;
@@ -519,6 +588,7 @@ Future<void> main(List<String> args) async {
       port: port,
     ),
     permissionLookup: lookupPermissions,
+    peerPermissionLookup: lookupPermissionsWithHost,
     onPeerPaired: (peer) async {
       await upsertPeer(peer);
       stdout.writeln(
@@ -657,18 +727,33 @@ Future<void> main(List<String> args) async {
     },
   );
 
-  // Local-only console guard (only accepts 127.0.0.1 / ::1 requests).
-  bool isLocalRequest(Request req) {
+  // Per-session secret token protecting all local Web Console APIs against CSRF & DNS rebinding.
+  final consoleSecret = LinkDropSecurity.generateSecureToken(length: 32);
+
+  bool isSafeConsoleReq(Request req, {bool requireToken = true}) {
     final connInfo =
         req.context['shelf.io.connection_info'] as HttpConnectionInfo?;
-    final addr = connInfo?.remoteAddress.address ?? '';
-    return addr == '127.0.0.1' || addr == '::1' || addr == '::ffff:127.0.0.1';
+    final provided = req.headers['x-console-token']?.trim() ??
+        req.url.queryParameters['ct']?.trim();
+    return LinkDropSecurity.isSafeConsoleRequest(
+      remoteAddress: connInfo?.remoteAddress.address ?? '',
+      port: boundPort,
+      hostHeader: req.headers['host'],
+      originHeader: req.headers['origin'],
+      secFetchSite: req.headers['sec-fetch-site'],
+      providedConsoleToken: provided,
+      expectedConsoleToken: consoleSecret,
+      requireConsoleToken: requireToken,
+    );
   }
 
   Response jsonResp(int code, Object body) => Response(
         code,
         body: jsonEncode(body),
-        headers: {'content-type': 'application/json; charset=utf-8'},
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+        },
       );
 
   String buildPairUri() => PeerDevice.buildPairingUri(
@@ -682,16 +767,21 @@ Future<void> main(List<String> args) async {
 
   final consoleRouter = Router()
     ..get('/', (Request req) {
-      if (!isLocalRequest(req)) {
+      if (!isSafeConsoleReq(req, requireToken: false)) {
         return Response.forbidden('Console is only accessible on localhost');
       }
       return Response.ok(
-        _consoleHtml,
-        headers: {'content-type': 'text/html; charset=utf-8'},
+        _consoleHtml.replaceFirst('__LINKDROP_CONSOLE_TOKEN__', consoleSecret),
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'cache-control': 'no-store',
+          'x-frame-options': 'DENY',
+          'content-security-policy': "frame-ancestors 'none'",
+        },
       );
     })
     ..get('/console/state', (Request req) async {
-      if (!isLocalRequest(req)) return Response.forbidden('Local only');
+      if (!isSafeConsoleReq(req)) return Response.forbidden('Forbidden');
       return jsonResp(200, {
         'deviceId': deviceId,
         'deviceName': name,
@@ -712,7 +802,7 @@ Future<void> main(List<String> args) async {
       });
     })
     ..get('/console/clip-image/<id>', (Request req, String id) async {
-      if (!isLocalRequest(req)) return Response.forbidden('Local only');
+      if (!isSafeConsoleReq(req)) return Response.forbidden('Forbidden');
       final item =
           clipboardHistory.where((e) => e['id'] == id).firstOrNull;
       final imgPath = (item?['localImagePath'] as String?) ??
@@ -727,11 +817,11 @@ Future<void> main(List<String> args) async {
       final mime = (item?['contentType'] as String?) ?? 'image/png';
       return Response.ok(
         file.openRead(),
-        headers: {'content-type': mime},
+        headers: {'content-type': mime, 'cache-control': 'no-store'},
       );
     })
     ..post('/console/copy-clip/<id>', (Request req, String id) async {
-      if (!isLocalRequest(req)) return Response.forbidden('Local only');
+      if (!isSafeConsoleReq(req)) return Response.forbidden('Forbidden');
       final item =
           clipboardHistory.where((e) => e['id'] == id).firstOrNull;
       if (item == null) {
@@ -759,7 +849,7 @@ Future<void> main(List<String> args) async {
       return jsonResp(200, {'ok': ok, 'kind': '文本'});
     })
     ..post('/console/peers', (Request req) async {
-      if (!isLocalRequest(req)) return Response.forbidden('Local only');
+      if (!isSafeConsoleReq(req)) return Response.forbidden('Forbidden');
       final data = jsonDecode(await req.readAsString()) as Map<String, dynamic>;
       final pairUri = (data['pairUri'] as String?)?.trim() ?? '';
       PeerDevice? peer;
@@ -804,7 +894,7 @@ Future<void> main(List<String> args) async {
       });
     })
     ..post('/console/peers/<id>/perms', (Request req, String id) async {
-      if (!isLocalRequest(req)) return Response.forbidden('Local only');
+      if (!isSafeConsoleReq(req)) return Response.forbidden('Forbidden');
       final data = jsonDecode(await req.readAsString()) as Map<String, dynamic>;
       peers = peers.map((d) {
         if (d.id != id) return d;
@@ -820,13 +910,13 @@ Future<void> main(List<String> args) async {
       return jsonResp(200, {'ok': true});
     })
     ..delete('/console/peers/<id>', (Request req, String id) async {
-      if (!isLocalRequest(req)) return Response.forbidden('Local only');
+      if (!isSafeConsoleReq(req)) return Response.forbidden('Forbidden');
       peers.removeWhere((d) => d.id == id);
       await savePeers();
       return jsonResp(200, {'ok': true});
     })
     ..post('/console/settings/auto-clip', (Request req) async {
-      if (!isLocalRequest(req)) return Response.forbidden('Local only');
+      if (!isSafeConsoleReq(req)) return Response.forbidden('Forbidden');
       final data = jsonDecode(await req.readAsString()) as Map<String, dynamic>;
       if (data.containsKey('enabled')) {
         autoSyncClipboard = data['enabled'] as bool? ?? autoSyncClipboard;
@@ -845,7 +935,7 @@ Future<void> main(List<String> args) async {
       });
     })
     ..post('/console/send-clipboard', (Request req) async {
-      if (!isLocalRequest(req)) return Response.forbidden('Local only');
+      if (!isSafeConsoleReq(req)) return Response.forbidden('Forbidden');
       final data = jsonDecode(await req.readAsString()) as Map<String, dynamic>;
       final onlyPeerId = data['peerId'] as String?;
       final text = (data['text'] as String?) ?? '';
@@ -893,7 +983,7 @@ Future<void> main(List<String> args) async {
       return jsonResp(200, res);
     })
     ..post('/console/send-file', (Request req) async {
-      if (!isLocalRequest(req)) return Response.forbidden('Local only');
+      if (!isSafeConsoleReq(req)) return Response.forbidden('Forbidden');
       final peerId = req.headers['x-target-peer-id']?.trim() ?? '';
       final rawName = req.headers['x-file-name'] ?? 'file.bin';
       final fileName = LinkDropServer.sanitizeFileName(rawName);
@@ -946,6 +1036,7 @@ Future<void> main(List<String> args) async {
     });
 
   boundPort = await server.start(
+    bindAddress: bindAddress,
     port: port,
     fallbackHandler: consoleRouter.call,
   );
@@ -1016,7 +1107,7 @@ Future<void> main(List<String> args) async {
   stdout.writeln('==============================================');
   stdout.writeln('电脑控制台 : http://127.0.0.1:$boundPort/');
   stdout.writeln('设备名称   : $name (${platform.label})');
-  stdout.writeln('监听地址   : 0.0.0.0:$boundPort');
+  stdout.writeln('监听地址   : $bindAddress:$boundPort');
   stdout.writeln('本机 IP    : ${ips.join(', ')}');
   stdout.writeln('保存目录   : $saveDir');
   stdout.writeln('剪贴板引擎 : ${richClip.backendName}（文字 / 截图图片 / 复制的文件 ≤50MB）');
@@ -1265,7 +1356,15 @@ const String _consoleHtml = r'''<!DOCTYPE html>
 <div class="toast" id="toast"></div>
 
 <script>
+const CONSOLE_TOKEN = '__LINKDROP_CONSOLE_TOKEN__';
 let state = null;
+
+function consoleFetch(url, opts = {}) {
+  const headers = Object.assign({}, opts.headers || {}, {
+    'x-console-token': CONSOLE_TOKEN,
+  });
+  return fetch(url, Object.assign({}, opts, { headers }));
+}
 
 function toast(msg, isErr=false) {
   const el = document.getElementById('toast');
@@ -1282,7 +1381,7 @@ function esc(s) {
 
 async function refresh() {
   try {
-    const r = await fetch('/console/state');
+    const r = await consoleFetch('/console/state');
     state = await r.json();
     render();
   } catch (e) {}
@@ -1333,7 +1432,7 @@ function render() {
         const badgeCls = c.isIncoming ? 'badge in' : 'badge';
         const kindTag = c.isImage ? '图片' : (c.isFile ? '文件' : '文本');
         const bodyHtml = c.isImage
-          ? `<img class="thumb" src="/console/clip-image/${encodeURIComponent(c.id)}" alt="${esc(c.fileName || 'image')}" /><div class="sub" style="margin-top:6px;">${esc(c.fileName || c.text)}</div>`
+          ? `<img class="thumb" src="/console/clip-image/${encodeURIComponent(c.id)}?ct=${encodeURIComponent(CONSOLE_TOKEN)}" alt="${esc(c.fileName || 'image')}" /><div class="sub" style="margin-top:6px;">${esc(c.fileName || c.text)}</div>`
           : (c.isFile
               ? `<div style="margin-top:6px;font-weight:600;">${esc(c.fileName || c.text)}</div><div class="sub" style="font-family:ui-monospace,monospace;">${esc(c.savedPath || '')}</div>`
               : `<div style="margin-top:6px;white-space:pre-wrap;word-break:break-word;line-height:1.5;">${esc(c.text)}</div>`);
@@ -1367,7 +1466,7 @@ async function copyPairUri() {
 }
 
 async function copyClipItem(id) {
-  const r = await fetch(`/console/copy-clip/${encodeURIComponent(id)}`, { method: 'POST' });
+  const r = await consoleFetch(`/console/copy-clip/${encodeURIComponent(id)}`, { method: 'POST' });
   const j = await r.json();
   if (j.ok) toast(`已将${j.kind || '内容'}写入电脑剪贴板，可直接 Ctrl+V 粘贴`);
   else toast(j.error || '写入失败', true);
@@ -1376,7 +1475,7 @@ async function copyClipItem(id) {
 async function addPeer() {
   const pairUri = document.getElementById('addPairInput').value.trim();
   if (!pairUri) return toast('请粘贴手机设置页的配对链接', true);
-  const r = await fetch('/console/peers', {
+  const r = await consoleFetch('/console/peers', {
     method: 'POST', headers: {'content-type':'application/json'},
     body: JSON.stringify({ pairUri })
   });
@@ -1391,7 +1490,7 @@ async function addPeer() {
 }
 
 async function setPerm(id, key, val) {
-  await fetch(`/console/peers/${encodeURIComponent(id)}/perms`, {
+  await consoleFetch(`/console/peers/${encodeURIComponent(id)}/perms`, {
     method: 'POST', headers: {'content-type':'application/json'},
     body: JSON.stringify({ [key]: val })
   });
@@ -1399,7 +1498,7 @@ async function setPerm(id, key, val) {
 }
 
 async function delPeer(id) {
-  await fetch(`/console/peers/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  await consoleFetch(`/console/peers/${encodeURIComponent(id)}`, { method: 'DELETE' });
   refresh();
 }
 
@@ -1407,7 +1506,7 @@ async function updateAutoSettings() {
   const enabled = document.getElementById('autoClipChk').checked;
   const images = document.getElementById('autoImgChk').checked;
   const files = document.getElementById('autoFileChk').checked;
-  await fetch('/console/settings/auto-clip', {
+  await consoleFetch('/console/settings/auto-clip', {
     method: 'POST', headers: {'content-type':'application/json'},
     body: JSON.stringify({ enabled, images, files })
   });
@@ -1417,7 +1516,7 @@ async function updateAutoSettings() {
 async function sendClip(fromSystem) {
   const peerId = document.getElementById('targetSelect').value || null;
   const text = fromSystem ? '' : document.getElementById('clipInput').value;
-  const r = await fetch('/console/send-clipboard', {
+  const r = await consoleFetch('/console/send-clipboard', {
     method: 'POST', headers: {'content-type':'application/json'},
     body: JSON.stringify({ text, fromSystem, peerId })
   });
@@ -1439,7 +1538,7 @@ async function sendFiles(fileList) {
   for (const file of fileList) {
     log.textContent = `正在发送 ${file.name} (${(file.size/1024/1024).toFixed(2)} MB)...`;
     try {
-      const r = await fetch('/console/send-file', {
+      const r = await consoleFetch('/console/send-file', {
         method: 'POST',
         headers: {
           'x-target-peer-id': peerId,
