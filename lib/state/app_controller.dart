@@ -365,13 +365,23 @@ class AppController extends ChangeNotifier {
         return res.mediaUri;
       }
     }
-    if (treeUri == null || treeUri.isEmpty) return null;
-    return _nativeBridge.saveFileToSaf(
-      treeUri: treeUri,
+    if (treeUri != null && treeUri.isNotEmpty) {
+      return _nativeBridge.saveFileToSaf(
+        treeUri: treeUri,
+        fileName: fileName,
+        mimeType: mimeType,
+        sourcePath: tempFilePath,
+      );
+    }
+    final downloadUri = await _nativeBridge.saveFileToDownloadsNative(
+      sourcePath: tempFilePath,
       fileName: fileName,
       mimeType: mimeType,
-      sourcePath: tempFilePath,
     );
+    if (downloadUri != null && downloadUri.isNotEmpty) {
+      return downloadUri;
+    }
+    return null;
   }
 
   DevicePermissions _lookupPermissions(String senderId) {
@@ -998,6 +1008,138 @@ class AppController extends ChangeNotifier {
     if (!Platform.isAndroid) return;
     _trackedTempImageCount = await _nativeBridge.getTempImageCountNative();
     notifyListeners();
+  }
+
+  static bool isOpenableSavedPath(String? path) {
+    if (path == null) return false;
+    final trimmed = path.trim();
+    if (trimmed.isEmpty) return false;
+    return trimmed.startsWith('content://') ||
+        trimmed.startsWith('/') ||
+        RegExp(r'^[A-Za-z]:[\\/]').hasMatch(trimmed);
+  }
+
+  String formatDisplayPath(String? savedPath, {String? fileName}) {
+    if (savedPath == null || savedPath.isEmpty) return '';
+    final suffix = (fileName != null && fileName.isNotEmpty) ? '/$fileName' : '';
+    if (savedPath.startsWith('content://media/')) {
+      final lower = savedPath.toLowerCase();
+      if (lower.contains('/downloads/')) {
+        return '下载/LinkDrop$suffix';
+      }
+      if (lower.contains('/images/')) {
+        return '相册/LinkDrop$suffix';
+      }
+      return '系统媒体库$suffix';
+    }
+    if (savedPath.startsWith('content://')) {
+      final safName = _settings?.safDisplayName?.trim() ?? '';
+      return '${safName.isNotEmpty ? safName : '已选目录'}$suffix';
+    }
+    return savedPath;
+  }
+
+  Future<bool> openSavedFile(
+    String? pathOrUri, {
+    String? fileName,
+    String? mimeType,
+  }) async {
+    if (!isOpenableSavedPath(pathOrUri)) return false;
+    final target = pathOrUri!.trim();
+    if (Platform.isAndroid) {
+      final effectiveMime = (mimeType != null &&
+              mimeType.isNotEmpty &&
+              mimeType != 'application/octet-stream')
+          ? mimeType
+          : _guessMimeType(fileName ?? target);
+      return _nativeBridge.openFileNative(
+        pathOrUri: target,
+        mimeType: effectiveMime,
+      );
+    }
+    if (!await File(target).exists()) return false;
+    try {
+      if (Platform.isLinux) {
+        await Process.start(
+          'xdg-open',
+          [target],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+      if (Platform.isWindows) {
+        await Process.start(
+          'cmd',
+          ['/c', 'start', '', target],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+      if (Platform.isMacOS) {
+        await Process.start(
+          'open',
+          [target],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  Future<bool> openContainingFolder(String? path) async {
+    if (Platform.isAndroid || Platform.isIOS) return false;
+    if (!isOpenableSavedPath(path)) return false;
+    final target = path!.trim();
+    final file = File(target);
+    if (!await file.exists()) return false;
+    try {
+      if (Platform.isLinux) {
+        await Process.start(
+          'xdg-open',
+          [file.parent.path],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+      if (Platform.isWindows) {
+        await Process.start(
+          'explorer',
+          ['/select,$target'],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+      if (Platform.isMacOS) {
+        await Process.start(
+          'open',
+          ['-R', target],
+          mode: ProcessStartMode.detached,
+        );
+        return true;
+      }
+    } catch (_) {}
+    return false;
+  }
+
+  Future<bool> shareSavedFile({
+    required String pathOrUri,
+    String? fileName,
+    String? mimeType,
+  }) async {
+    if (!Platform.isAndroid || !isOpenableSavedPath(pathOrUri)) return false;
+    final target = pathOrUri.trim();
+    final isContent = target.startsWith('content://');
+    final effectiveMime = (mimeType != null &&
+            mimeType.isNotEmpty &&
+            mimeType != 'application/octet-stream')
+        ? mimeType
+        : _guessMimeType(fileName ?? target);
+    return _nativeBridge.shareFileNative(
+      sourcePath: isContent ? null : target,
+      existingUri: isContent ? target : null,
+      mimeType: effectiveMime,
+    );
   }
 
   Future<bool> shareClipboardEntry(ClipboardEntry item) async {
@@ -1715,11 +1857,48 @@ class AppController extends ChangeNotifier {
         return 'application/pdf';
       case '.txt':
       case '.md':
+      case '.yaml':
+      case '.yml':
+      case '.json':
+      case '.log':
+      case '.csv':
+      case '.ini':
+      case '.conf':
+      case '.toml':
+      case '.sh':
+      case '.py':
+      case '.dart':
         return 'text/plain';
+      case '.doc':
+        return 'application/msword';
+      case '.docx':
+        return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+      case '.xls':
+        return 'application/vnd.ms-excel';
+      case '.xlsx':
+        return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+      case '.ppt':
+        return 'application/vnd.ms-powerpoint';
+      case '.pptx':
+        return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
       case '.mp4':
         return 'video/mp4';
+      case '.mov':
+        return 'video/quicktime';
+      case '.mkv':
+        return 'video/x-matroska';
+      case '.mp3':
+        return 'audio/mpeg';
+      case '.wav':
+        return 'audio/wav';
       case '.zip':
         return 'application/zip';
+      case '.7z':
+        return 'application/x-7z-compressed';
+      case '.rar':
+        return 'application/vnd.rar';
+      case '.apk':
+        return 'application/vnd.android.package-archive';
       default:
         return 'application/octet-stream';
     }
@@ -1976,10 +2155,13 @@ class AppController extends ChangeNotifier {
         unawaited(_applyDesktopFilesClipboard([savedPath], origin: origin));
       }
       if (Platform.isAndroid) {
+        final loc = formatDisplayPath(savedPath);
         unawaited(
           _nativeBridge.notifyEvent(
-            title: '收到来自 $senderName 的复制文件',
-            body: fileName,
+            title: '已保存文件 · 点击打开',
+            body: '$fileName\n位置：$loc',
+            openUri: savedPath,
+            mimeType: _guessMimeType(fileName),
           ),
         );
       }
@@ -1987,10 +2169,13 @@ class AppController extends ChangeNotifier {
     }
 
     if (Platform.isAndroid) {
+      final loc = formatDisplayPath(savedPath);
       unawaited(
         _nativeBridge.notifyEvent(
-          title: '已收到来自 $senderName 的文件',
-          body: fileName,
+          title: '已收到文件 · 点击打开',
+          body: '$fileName\n位置：$loc',
+          openUri: savedPath,
+          mimeType: _guessMimeType(fileName),
         ),
       );
     }

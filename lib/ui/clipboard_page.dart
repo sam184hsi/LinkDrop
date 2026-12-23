@@ -504,6 +504,83 @@ class _ClipboardPageState extends State<ClipboardPage> {
     );
   }
 
+  Future<void> _copyHistoryItem(
+    BuildContext context,
+    ClipboardEntry item,
+    String? imgPath,
+    bool hasImageFile,
+  ) async {
+    if (hasImageFile && imgPath != null) {
+      final ok = await widget.controller.copyImageToClipboard(
+        imgPath,
+        existingUri: item.savedPath,
+        sha256Hex: item.sha256Hex,
+        originDeviceId: item.isIncoming ? item.originDeviceId : null,
+        originDeviceName: item.isIncoming ? item.originDeviceName : null,
+      );
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(ok ? '已复制图片到剪贴板' : '复制图片失败')),
+        );
+      }
+      return;
+    }
+    if (item.isFile && item.savedPath != null) {
+      final copiedFile = await widget.controller.copyFilesToClipboard(
+        [item.savedPath!],
+        originDeviceId: item.isIncoming ? item.originDeviceId : null,
+        originDeviceName: item.isIncoming ? item.originDeviceName : null,
+      );
+      if (!copiedFile) {
+        final fallbackText = widget.controller.formatDisplayPath(
+          item.savedPath,
+          fileName: item.fileName,
+        );
+        await widget.controller.copyTextToLocalClipboard(
+          fallbackText.isNotEmpty ? fallbackText : item.savedPath!,
+        );
+      }
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              copiedFile
+                  ? '已复制文件到剪贴板，可直接粘贴'
+                  : '已复制文件位置（点击「打开」或「分享」可直接使用）',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+    await widget.controller.copyTextToLocalClipboard(item.text);
+    if (context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已复制到剪贴板')),
+      );
+    }
+  }
+
+  Future<void> _openHistoryFile(
+    BuildContext context,
+    ClipboardEntry item, {
+    String? fallbackPath,
+  }) async {
+    final target = AppController.isOpenableSavedPath(item.savedPath)
+        ? item.savedPath
+        : fallbackPath;
+    final ok = await widget.controller.openSavedFile(
+      target,
+      fileName: item.fileName,
+      mimeType: item.isImage ? item.contentType : null,
+    );
+    if (!ok && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('无法打开该文件，可能已被移动或系统暂无可用应用')),
+      );
+    }
+  }
+
   Widget _buildHistoryCard(
     BuildContext context,
     AppColors c,
@@ -516,6 +593,20 @@ class _ClipboardPageState extends State<ClipboardPage> {
     final imgPath = item.localImagePath;
     final hasImageFile =
         item.isImage && imgPath != null && File(imgPath).existsSync();
+    final canOpenFile =
+        item.isFile && AppController.isOpenableSavedPath(item.savedPath);
+    final canOpenImage = hasImageFile &&
+        AppController.isOpenableSavedPath(item.savedPath ?? imgPath);
+    final displayFilePath = item.isFile && item.savedPath != null
+        ? widget.controller.formatDisplayPath(
+            item.savedPath,
+            fileName: item.fileName,
+          )
+        : '';
+    final isFriendlyFilePath = displayFilePath.startsWith('下载/') ||
+        displayFilePath.startsWith('相册/') ||
+        displayFilePath.startsWith('系统媒体库') ||
+        displayFilePath.startsWith('已选目录');
 
     final leadingIcon = item.isImage
         ? Icons.image_outlined
@@ -527,243 +618,306 @@ class _ClipboardPageState extends State<ClipboardPage> {
 
     return GlassCard(
       radius: 18,
-      padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+      padding: const EdgeInsets.fromLTRB(14, 12, 14, 12),
       margin: const EdgeInsets.only(bottom: 10),
-      child: Row(
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Container(
-            width: 32,
-            height: 32,
-            decoration: BoxDecoration(
-              color: tint.withValues(alpha: 0.14),
-              borderRadius: BorderRadius.circular(10),
-            ),
-            child: Icon(
-              leadingIcon,
-              size: 16,
-              color: tint,
-            ),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                width: 32,
+                height: 32,
+                decoration: BoxDecoration(
+                  color: tint.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(
+                  leadingIcon,
+                  size: 16,
+                  color: tint,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (hasImageFile) ...[
+                      GestureDetector(
+                        onTap: () => _showImagePreview(context, item, imgPath),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(12),
+                          child: Container(
+                            decoration: BoxDecoration(
+                              border: Border.all(color: c.border),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Image.file(
+                              File(imgPath),
+                              height: 140,
+                              width: double.infinity,
+                              fit: BoxFit.cover,
+                              errorBuilder: (_, _, _) => Padding(
+                                padding: const EdgeInsets.all(12),
+                                child: Text(
+                                  item.fileName ?? item.text,
+                                  style: TextStyle(color: c.textSecondary),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Text(
+                        item.fileName ?? item.text,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.w600,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      if (item.isKept) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          '已永久保存到相册 · 不受数量上限与分享删除影响',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            fontWeight: FontWeight.w500,
+                            color: c.online,
+                          ),
+                        ),
+                      ] else if (item.savedPath
+                              ?.startsWith('content://media/') ==
+                          true) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          '临时存入相册 · 微信点「+」可直接发（点保存永久保留）',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ] else if (item.isFile) ...[
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: canOpenFile
+                            ? () => _openHistoryFile(context, item)
+                            : null,
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              item.fileName ?? item.text,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: c.textPrimary,
+                              ),
+                            ),
+                            if (displayFilePath.isNotEmpty) ...[
+                              const SizedBox(height: 3),
+                              Row(
+                                children: [
+                                  Icon(
+                                    Icons.folder_outlined,
+                                    size: 13,
+                                    color: c.textTertiary,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Expanded(
+                                    child: Text(
+                                      displayFilePath,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontFamily: isFriendlyFilePath
+                                            ? null
+                                            : 'monospace',
+                                        color: c.textSecondary,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                    ] else
+                      GestureDetector(
+                        behavior: HitTestBehavior.opaque,
+                        onTap: () => _copyHistoryItem(
+                          context,
+                          item,
+                          imgPath,
+                          hasImageFile,
+                        ),
+                        child: Text(
+                          item.text,
+                          maxLines: 4,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            height: 1.45,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                      ),
+                    const SizedBox(height: 4),
+                    Text(
+                      '${item.isIncoming ? "来自" : "发自"} ${item.originDeviceName} · $timeStr',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: c.textTertiary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
           ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+          const SizedBox(height: 9),
+          Padding(
+            padding: const EdgeInsets.only(left: 44),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
               children: [
                 if (hasImageFile) ...[
-                  GestureDetector(
-                    onTap: () => _showImagePreview(context, item, imgPath),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(12),
-                      child: Container(
-                        decoration: BoxDecoration(
-                          border: Border.all(color: c.border),
-                          borderRadius: BorderRadius.circular(12),
-                        ),
-                        child: Image.file(
-                          File(imgPath),
-                          height: 140,
-                          width: double.infinity,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => Padding(
-                            padding: const EdgeInsets.all(12),
-                            child: Text(
-                              item.fileName ?? item.text,
-                              style: TextStyle(color: c.textSecondary),
-                            ),
-                          ),
-                        ),
+                  _CardActionChip(
+                    icon: Icons.copy_rounded,
+                    label: '复制',
+                    emphasized: !Platform.isAndroid,
+                    onTap: () =>
+                        _copyHistoryItem(context, item, imgPath, hasImageFile),
+                  ),
+                  if (Platform.isAndroid)
+                    _CardActionChip(
+                      icon: Icons.shortcut_rounded,
+                      label: '分享',
+                      emphasized: true,
+                      onTap: () async {
+                        final ok =
+                            await widget.controller.shareClipboardEntry(item);
+                        if (!ok && context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('无法调起系统分享')),
+                          );
+                        }
+                      },
+                    ),
+                  if (canOpenImage)
+                    _CardActionChip(
+                      icon: Icons.open_in_new_rounded,
+                      label: '打开',
+                      onTap: () => _openHistoryFile(
+                        context,
+                        item,
+                        fallbackPath: imgPath,
                       ),
                     ),
-                  ),
-                  const SizedBox(height: 6),
-                  Text(
-                    item.fileName ?? item.text,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 12.5,
-                      fontWeight: FontWeight.w600,
-                      color: c.textPrimary,
+                  if (Platform.isAndroid)
+                    _CardActionChip(
+                      icon: item.isKept
+                          ? Icons.download_done_rounded
+                          : Icons.download_rounded,
+                      label: item.isKept ? '已保存' : '保存',
+                      success: true,
+                      onTap: item.isKept
+                          ? null
+                          : () async {
+                              await widget.controller.keepClipboardEntry(item);
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content:
+                                        Text('已永久保存到相册（不受上限与分享删除影响）'),
+                                  ),
+                                );
+                              }
+                            },
                     ),
-                  ),
-                  if (item.isKept) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      '已永久保存到相册 · 不受数量上限与分享删除影响',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w500,
-                        color: c.online,
-                      ),
-                    ),
-                  ] else if (item.savedPath?.startsWith('content://media/') ==
-                      true) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      '临时存入相册 · 微信点「+」可直接发（点保存永久保留）',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        color: c.textSecondary,
-                      ),
-                    ),
-                  ],
-                ] else if (item.isFile) ...[
-                  Text(
-                    item.fileName ?? item.text,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w600,
-                      color: c.textPrimary,
-                    ),
-                  ),
-                  if (item.savedPath != null && item.savedPath!.isNotEmpty) ...[
-                    const SizedBox(height: 2),
-                    Text(
-                      item.savedPath!,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontFamily: 'monospace',
-                        color: c.textSecondary,
-                      ),
-                    ),
-                  ],
-                ] else
-                  Text(
-                    item.text,
-                    maxLines: 4,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      height: 1.45,
-                      color: c.textPrimary,
-                    ),
-                  ),
-                const SizedBox(height: 4),
-                Text(
-                  '${item.isIncoming ? "来自" : "发自"} ${item.originDeviceName} · $timeStr',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    color: c.textTertiary,
-                  ),
-                ),
-              ],
-            ),
-          ),
-          Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              if (Platform.isAndroid && (hasImageFile || item.isFile))
-                IconButton(
-                  icon: Icon(
-                    Icons.shortcut_rounded,
-                    size: 20,
-                    color: c.accent,
-                  ),
-                  tooltip: '分享到微信/其他应用',
-                  onPressed: () async {
-                    final ok = await widget.controller.shareClipboardEntry(item);
-                    if (!ok && context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('无法调起系统分享')),
-                      );
-                    }
-                  },
-                ),
-              if (Platform.isAndroid && hasImageFile)
-                IconButton(
-                  icon: Icon(
-                    item.isKept
-                        ? Icons.download_done_rounded
-                        : Icons.download_rounded,
-                    size: 20,
-                    color: c.online,
-                  ),
-                  tooltip: item.isKept ? '已永久保存' : '永久保存到本地相册',
-                  onPressed: item.isKept
-                      ? null
-                      : () async {
-                          await widget.controller.keepClipboardEntry(item);
-                          if (context.mounted) {
-                            ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                content: Text('已永久保存到相册（不受上限与分享删除影响）'),
-                              ),
-                            );
-                          }
-                        },
-                ),
-              if (hasImageFile)
-                IconButton(
-                  icon: Icon(
-                    Icons.delete_outline_rounded,
-                    size: 19,
-                    color: c.danger,
-                  ),
-                  tooltip: '删除截图',
-                  onPressed: () async {
-                    await widget.controller.deleteClipboardEntry(item);
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('已删除截图')),
-                      );
-                    }
-                  },
-                )
-              else
-                IconButton(
-                  icon: Icon(
-                    Icons.copy_rounded,
-                    size: 18,
-                    color: c.textSecondary,
-                  ),
-                  tooltip: '复制',
-                  onPressed: () async {
-                    if (item.isFile && item.savedPath != null) {
-                      final copiedFile = await widget.controller
-                          .copyFilesToClipboard(
-                        [item.savedPath!],
-                        originDeviceId:
-                            item.isIncoming ? item.originDeviceId : null,
-                        originDeviceName:
-                            item.isIncoming ? item.originDeviceName : null,
-                      );
-                      if (!copiedFile) {
-                        await widget.controller
-                            .copyTextToLocalClipboard(item.savedPath!);
-                      }
+                  _CardActionChip(
+                    icon: Icons.delete_outline_rounded,
+                    label: '删除',
+                    danger: true,
+                    onTap: () async {
+                      await widget.controller.deleteClipboardEntry(item);
                       if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              copiedFile
-                                  ? '已复制文件到剪贴板，可直接粘贴'
-                                  : '已复制文件保存路径（点上方分享箭头可发给微信）',
-                            ),
-                          ),
+                          const SnackBar(content: Text('已删除截图')),
                         );
                       }
-                      return;
-                    }
-                    await widget.controller.copyTextToLocalClipboard(item.text);
-                    if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('已复制到剪贴板')),
-                      );
-                    }
-                  },
-                ),
-            ],
+                    },
+                  ),
+                ] else if (item.isFile) ...[
+                  if (canOpenFile)
+                    _CardActionChip(
+                      icon: Icons.open_in_new_rounded,
+                      label: '打开',
+                      emphasized: true,
+                      onTap: () => _openHistoryFile(context, item),
+                    ),
+                  if (Platform.isAndroid && canOpenFile)
+                    _CardActionChip(
+                      icon: Icons.shortcut_rounded,
+                      label: '分享',
+                      onTap: () async {
+                        final ok =
+                            await widget.controller.shareClipboardEntry(item);
+                        if (!ok && context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('无法调起系统分享')),
+                          );
+                        }
+                      },
+                    ),
+                  if (!Platform.isAndroid && canOpenFile)
+                    _CardActionChip(
+                      icon: Icons.folder_open_rounded,
+                      label: '所在目录',
+                      onTap: () async {
+                        final ok = await widget.controller
+                            .openContainingFolder(item.savedPath);
+                        if (!ok && context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('无法打开所在文件夹')),
+                          );
+                        }
+                      },
+                    ),
+                  _CardActionChip(
+                    icon: Icons.copy_rounded,
+                    label: '复制',
+                    onTap: () =>
+                        _copyHistoryItem(context, item, imgPath, hasImageFile),
+                  ),
+                ] else ...[
+                  _CardActionChip(
+                    icon: Icons.copy_rounded,
+                    label: '复制',
+                    emphasized: true,
+                    onTap: () =>
+                        _copyHistoryItem(context, item, imgPath, hasImageFile),
+                  ),
+                ],
+              ],
+            ),
           ),
         ],
       ),
@@ -1018,6 +1172,18 @@ class _ClipboardPageState extends State<ClipboardPage> {
                     ),
                   ],
                   IconButton(
+                    icon: Icon(
+                      Icons.open_in_new_rounded,
+                      size: 19,
+                      color: c.textSecondary,
+                    ),
+                    tooltip: '系统应用打开',
+                    onPressed: () async {
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      await _openHistoryFile(context, item, fallbackPath: path);
+                    },
+                  ),
+                  IconButton(
                     icon: Icon(Icons.copy_rounded, size: 19, color: c.textSecondary),
                     tooltip: '复制图片',
                     onPressed: () async {
@@ -1059,6 +1225,80 @@ class _ClipboardPageState extends State<ClipboardPage> {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _CardActionChip extends StatelessWidget {
+  const _CardActionChip({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+    this.emphasized = false,
+    this.success = false,
+    this.danger = false,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback? onTap;
+  final bool emphasized;
+  final bool success;
+  final bool danger;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final enabled = onTap != null;
+
+    Color fg = c.textPrimary;
+    Color bg = c.glassSubtleFill;
+    Color border = c.border;
+
+    if (emphasized) {
+      fg = c.accent;
+      bg = c.accent.withValues(alpha: 0.13);
+      border = c.accent.withValues(alpha: 0.30);
+    } else if (success) {
+      fg = c.online;
+      bg = c.online.withValues(alpha: 0.12);
+      border = c.online.withValues(alpha: 0.28);
+    } else if (danger) {
+      fg = c.danger;
+      bg = c.danger.withValues(alpha: 0.10);
+      border = c.danger.withValues(alpha: 0.25);
+    }
+
+    if (!enabled) {
+      fg = fg.withValues(alpha: 0.65);
+    }
+
+    return TactileTap(
+      enabled: enabled,
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+        decoration: BoxDecoration(
+          color: bg,
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: border, width: 0.8),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 14, color: fg),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: fg,
+              ),
+            ),
+          ],
         ),
       ),
     );

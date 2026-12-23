@@ -7,6 +7,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ComponentName
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -31,6 +32,7 @@ import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.widget.RemoteViews
 import androidx.core.content.FileProvider
+import android.webkit.MimeTypeMap
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -46,6 +48,9 @@ class MainActivity : FlutterActivity() {
         private const val REQ_PICK_SAF_TREE = 4091
         private const val REQ_PICK_FILES = 4092
         private const val REQ_POST_NOTIF = 4093
+        private const val ACTION_OPEN_SAVED_FILE = "dev.linkdrop.linkdrop.ACTION_OPEN_SAVED_FILE"
+        private const val EXTRA_OPEN_URI = "open_uri"
+        private const val EXTRA_OPEN_MIME = "open_mime"
 
         @Volatile
         private var activeChannel: MethodChannel? = null
@@ -280,7 +285,9 @@ class MainActivity : FlutterActivity() {
                 "notifyEvent" -> {
                     val title = call.argument<String>("title") ?: "LinkDrop"
                     val body = call.argument<String>("body") ?: ""
-                    showEventNotification(title, body)
+                    val openUri = call.argument<String>("openUri")
+                    val mimeType = call.argument<String>("mimeType")
+                    showEventNotification(title, body, openUri, mimeType)
                     result.success(true)
                 }
                 "notifyImageEvent" -> {
@@ -544,6 +551,30 @@ class MainActivity : FlutterActivity() {
                     @Suppress("DEPRECATION")
                     startActivityForResult(pickIntent, REQ_PICK_FILES)
                 }
+                "saveFileToDownloadsNative" -> {
+                    val sourcePath = call.argument<String>("sourcePath") ?: ""
+                    val fileName = call.argument<String>("fileName") ?: "file.bin"
+                    val mimeType = call.argument<String>("mimeType") ?: "application/octet-stream"
+                    if (sourcePath.isEmpty() || !File(sourcePath).exists()) {
+                        result.success(null)
+                        return@setMethodCallHandler
+                    }
+                    ioExecutor.execute {
+                        val saved = saveFileToDownloadsMediaStore(File(sourcePath), fileName, mimeType)
+                        mainHandler.post { result.success(saved?.toString()) }
+                    }
+                }
+                "openFileNative" -> {
+                    val pathOrUri = call.argument<String>("pathOrUri") ?: ""
+                    val mimeType = call.argument<String>("mimeType") ?: ""
+                    if (pathOrUri.isEmpty()) {
+                        result.success(false)
+                        return@setMethodCallHandler
+                    }
+                    openPathOrUriAsync(pathOrUri, mimeType) { ok ->
+                        result.success(ok)
+                    }
+                }
                 "closeToPreviousApp" -> {
                     moveTaskToBack(true)
                     result.success(null)
@@ -570,6 +601,161 @@ class MainActivity : FlutterActivity() {
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun saveFileToDownloadsMediaStore(
+        sourceFile: File,
+        fileName: String,
+        mimeType: String
+    ): Uri? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
+        val guessed = resolveMimeType(null, fileName, mimeType)
+        val effectiveMime = if (guessed.isBlank() || guessed == "*/*") {
+            "application/octet-stream"
+        } else {
+            guessed
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+            put(MediaStore.Downloads.MIME_TYPE, effectiveMime)
+            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/LinkDrop")
+            put(MediaStore.Downloads.IS_PENDING, 1)
+        }
+        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            ?: return null
+        return try {
+            contentResolver.openOutputStream(uri)?.use { out ->
+                FileInputStream(sourceFile).use { input ->
+                    input.copyTo(out, 64 * 1024)
+                    out.flush()
+                }
+            } ?: throw IllegalStateException("openOutputStream returned null")
+            values.clear()
+            values.put(MediaStore.Downloads.IS_PENDING, 0)
+            contentResolver.update(uri, values, null, null)
+            uri
+        } catch (_: Exception) {
+            try {
+                contentResolver.delete(uri, null, null)
+            } catch (_: Exception) {
+            }
+            null
+        }
+    }
+
+    private fun resolveMimeType(uri: Uri?, pathOrName: String, hintMime: String): String {
+        val cleanHint = hintMime.trim()
+        if (cleanHint.isNotEmpty() && cleanHint != "application/octet-stream" && cleanHint != "*/*") {
+            return cleanHint
+        }
+        if (uri != null) {
+            try {
+                val crType = contentResolver.getType(uri)
+                if (!crType.isNullOrBlank() && crType != "application/octet-stream" && crType != "*/*") {
+                    return crType
+                }
+            } catch (_: Exception) {
+            }
+        }
+        val candidateName = when {
+            pathOrName.startsWith("content://") && uri != null -> queryDisplayName(uri) ?: ""
+            else -> pathOrName
+        }
+        val ext = candidateName.substringAfterLast('.', "").lowercase()
+        if (ext.isNotEmpty() && ext.length <= 8) {
+            val mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+            if (!mapped.isNullOrBlank() && mapped != "application/octet-stream") {
+                return mapped
+            }
+            when (ext) {
+                "md", "yaml", "yml", "json", "toml", "log", "ini", "conf",
+                "cfg", "sh", "py", "dart", "kt", "java", "c", "cpp", "h",
+                "hpp", "js", "ts", "xml", "csv", "txt" -> return "text/plain"
+                "apk" -> return "application/vnd.android.package-archive"
+                "7z" -> return "application/x-7z-compressed"
+                "rar" -> return "application/vnd.rar"
+            }
+        }
+        return if (cleanHint.isNotEmpty()) cleanHint else "*/*"
+    }
+
+    private fun openPathOrUriAsync(pathOrUri: String, mimeType: String, onDone: ((Boolean) -> Unit)? = null) {
+        ioExecutor.execute {
+            val resolvedUri: Uri? = when {
+                pathOrUri.startsWith("content://") -> Uri.parse(pathOrUri)
+                File(pathOrUri).exists() -> stageForFileProvider(File(pathOrUri), "open_out")
+                else -> null
+            }
+            if (resolvedUri == null) {
+                mainHandler.post { onDone?.invoke(false) }
+                return@execute
+            }
+            val resolvedMime = resolveMimeType(resolvedUri, pathOrUri, mimeType)
+            mainHandler.post {
+                val ok = launchOpenFileIntent(resolvedUri, resolvedMime)
+                onDone?.invoke(ok)
+            }
+        }
+    }
+
+    private fun launchOpenFileIntent(uri: Uri, mimeType: String): Boolean {
+        val effectiveMime = if (mimeType.isBlank()) "*/*" else mimeType
+        val selfComponent = ComponentName(this, MainActivity::class.java)
+
+        fun buildViewIntent(type: String): Intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, type)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        fun launchChooser(type: String): Boolean {
+            val target = buildViewIntent(type)
+            val chooser = Intent.createChooser(target, "选择打开方式").apply {
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(selfComponent))
+                }
+            }
+            return try {
+                startActivity(chooser)
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        val viewIntent = buildViewIntent(effectiveMime)
+        // If the user has an explicit external default app for a concrete MIME type,
+        // open directly; never route back into LinkDrop itself.
+        if (effectiveMime != "*/*" && effectiveMime != "application/octet-stream") {
+            val resolved = try {
+                packageManager.resolveActivity(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
+            } catch (_: Exception) {
+                null
+            }
+            val resolvedPkg = resolved?.activityInfo?.packageName
+            if (!resolvedPkg.isNullOrEmpty() &&
+                resolvedPkg != packageName &&
+                resolvedPkg != "android"
+            ) {
+                try {
+                    startActivity(viewIntent)
+                    return true
+                } catch (_: Exception) {
+                }
+            }
+            // Check whether any external app supports this concrete MIME type; if not,
+            // widen to "*/*" so the chooser still shows available file viewers.
+            val candidates = try {
+                packageManager.queryIntentActivities(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
+                    .filter { it.activityInfo?.packageName != packageName }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (candidates.isNotEmpty() && launchChooser(effectiveMime)) {
+                return true
+            }
+        }
+        return launchChooser("*/*")
     }
 
     private fun saveImageToMediaStore(sourceFile: File, fileName: String, mimeType: String): Uri? {
@@ -863,7 +1049,12 @@ class MainActivity : FlutterActivity() {
         return notifId
     }
 
-    private fun showEventNotification(title: String, body: String) {
+    private fun showEventNotification(
+        title: String,
+        body: String,
+        openUriStr: String? = null,
+        mimeType: String? = null
+    ) {
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -871,12 +1062,23 @@ class MainActivity : FlutterActivity() {
                 return
             }
             KeepAliveService.ensureChannels(this)
-            val openIntent = Intent(this, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-            }
             val piFlags = PendingIntent.FLAG_UPDATE_CURRENT or
                 (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
-            val pi = PendingIntent.getActivity(this, 1, openIntent, piFlags)
+            val reqCode = eventNotifCounter.incrementAndGet()
+
+            val finalIntent = if (!openUriStr.isNullOrEmpty()) {
+                Intent(this, MainActivity::class.java).apply {
+                    action = ACTION_OPEN_SAVED_FILE
+                    putExtra(EXTRA_OPEN_URI, openUriStr)
+                    putExtra(EXTRA_OPEN_MIME, mimeType ?: "")
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+            } else {
+                Intent(this, MainActivity::class.java).apply {
+                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                }
+            }
+            val pi = PendingIntent.getActivity(this, reqCode, finalIntent, piFlags)
 
             val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(this, KeepAliveService.EVENTS_CHANNEL_ID)
@@ -887,12 +1089,13 @@ class MainActivity : FlutterActivity() {
             val notif = builder
                 .setContentTitle(title)
                 .setContentText(body)
+                .setStyle(Notification.BigTextStyle().bigText(body))
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.notify(eventNotifCounter.incrementAndGet(), notif)
+            nm.notify(reqCode, notif)
         } catch (_: Exception) {
         }
     }
@@ -983,6 +1186,15 @@ class MainActivity : FlutterActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         val action = intent.action ?: return
+        if (action == ACTION_OPEN_SAVED_FILE) {
+            val openUri = intent.getStringExtra(EXTRA_OPEN_URI) ?: ""
+            val openMime = intent.getStringExtra(EXTRA_OPEN_MIME) ?: ""
+            intent.action = null
+            if (openUri.isNotEmpty()) {
+                openPathOrUriAsync(openUri, openMime)
+            }
+            return
+        }
         if (action != Intent.ACTION_SEND &&
             action != Intent.ACTION_SEND_MULTIPLE &&
             action != Intent.ACTION_VIEW

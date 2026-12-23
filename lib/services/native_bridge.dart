@@ -262,12 +262,16 @@ class NativeBridge {
   Future<void> notifyEvent({
     required String title,
     required String body,
+    String? openUri,
+    String? mimeType,
   }) async {
     if (!Platform.isAndroid) return;
     try {
       await _channel.invokeMethod<void>('notifyEvent', {
         'title': title,
         'body': body,
+        if (openUri != null && openUri.isNotEmpty) 'openUri': openUri,
+        if (mimeType != null && mimeType.isNotEmpty) 'mimeType': mimeType,
       });
     } catch (_) {}
   }
@@ -520,6 +524,43 @@ class NativeBridge {
             'existingUri': existingUri,
             'mimeType': mimeType,
             'deleteAfterShare': deleteAfterShare,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Saves a received file into Android's public `Download/LinkDrop` directory via
+  /// MediaStore.Downloads (Android 10+, zero storage permission required).
+  Future<String?> saveFileToDownloadsNative({
+    required String sourcePath,
+    required String fileName,
+    String mimeType = 'application/octet-stream',
+  }) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>('saveFileToDownloadsNative', {
+        'sourcePath': sourcePath,
+        'fileName': fileName,
+        'mimeType': mimeType,
+      });
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Opens a saved file (either `content://` URI or local path) using Android's
+  /// native `ACTION_VIEW` handler.
+  Future<bool> openFileNative({
+    required String pathOrUri,
+    String mimeType = '',
+  }) async {
+    if (!Platform.isAndroid || pathOrUri.isEmpty) return false;
+    try {
+      return await _channel.invokeMethod<bool>('openFileNative', {
+            'pathOrUri': pathOrUri,
+            'mimeType': mimeType,
           }) ??
           false;
     } catch (_) {

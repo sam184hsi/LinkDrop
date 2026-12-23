@@ -14,6 +14,7 @@ import 'package:linkdrop/services/linkdrop_server.dart';
 import 'package:linkdrop/services/reverse_ws_manager.dart';
 import 'package:linkdrop/services/rich_clipboard_service.dart';
 import 'package:linkdrop/services/tailscale_discovery.dart';
+import 'package:linkdrop/state/app_controller.dart';
 import 'package:path/path.dart' as p;
 
 void main() {
@@ -823,6 +824,55 @@ void main() {
       );
       expect(dl.ok, isTrue, reason: dl.error);
       expect(await File(dest).readAsBytes(), shotBytes);
+    });
+  });
+
+  group('Saved file openability & display path formatting', () {
+    test('isOpenableSavedPath accepts local paths & content URIs and rejects status text', () {
+      expect(AppController.isOpenableSavedPath(null), isFalse);
+      expect(AppController.isOpenableSavedPath(''), isFalse);
+      expect(AppController.isOpenableSavedPath('已推送通知到 Xiaomi 14，等待确认接收'), isFalse);
+      expect(AppController.isOpenableSavedPath('已发送接收询问'), isFalse);
+      expect(
+        AppController.isOpenableSavedPath('content://media/external/downloads/42'),
+        isTrue,
+      );
+      expect(
+        AppController.isOpenableSavedPath('/home/ros/Downloads/LinkDrop/test.pdf'),
+        isTrue,
+      );
+      expect(
+        AppController.isOpenableSavedPath(r'C:\Users\Alice\Downloads\test.pdf'),
+        isTrue,
+      );
+    });
+
+    test('formatDisplayPath renders friendly Android Download/Gallery locations', () {
+      final ctrl = AppController();
+      expect(
+        ctrl.formatDisplayPath(
+          'content://media/external/downloads/128',
+          fileName: 'report.pdf',
+        ),
+        '下载/LinkDrop/report.pdf',
+      );
+      expect(
+        ctrl.formatDisplayPath(
+          'content://media/external/downloads/128',
+        ),
+        '下载/LinkDrop',
+      );
+      expect(
+        ctrl.formatDisplayPath(
+          'content://media/external/images/media/99',
+          fileName: 'shot.png',
+        ),
+        '相册/LinkDrop/shot.png',
+      );
+      expect(
+        ctrl.formatDisplayPath('/home/ros/Downloads/LinkDrop/a.zip'),
+        '/home/ros/Downloads/LinkDrop/a.zip',
+      );
     });
   });
 }

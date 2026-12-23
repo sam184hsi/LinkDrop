@@ -241,7 +241,7 @@ class SettingsPage extends StatelessWidget {
                     subtitle: Text(
                       s.safDisplayName != null
                           ? s.safDisplayName!
-                          : '点击指定到 Download 等文件夹（免 Root）',
+                          : '默认存至 Download/LinkDrop（可另选其他目录）',
                       maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                     ),

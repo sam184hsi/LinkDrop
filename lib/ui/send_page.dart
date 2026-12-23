@@ -540,7 +540,9 @@ class _SendPageState extends State<SendPage> {
               ),
             )
           else
-            ...transfers.map((t) => _TransferTile(record: t)),
+            ...transfers.map(
+              (t) => _TransferTile(record: t, controller: widget.controller),
+            ),
         ],
       ),
     );
@@ -634,9 +636,13 @@ class _BentoActionCard extends StatelessWidget {
 }
 
 class _TransferTile extends StatelessWidget {
-  const _TransferTile({required this.record});
+  const _TransferTile({
+    required this.record,
+    required this.controller,
+  });
 
   final TransferRecord record;
+  final AppController controller;
 
   IconData _fileIcon(String name) {
     final lower = name.toLowerCase();
@@ -667,109 +673,202 @@ class _TransferTile extends StatelessWidget {
     return Icons.insert_drive_file_outlined;
   }
 
+  Future<void> _openFile(BuildContext context) async {
+    final ok = await controller.openSavedFile(
+      record.savedPath,
+      fileName: record.fileName,
+    );
+    if (!ok && context.mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('无法打开该文件，可能已被移动或系统暂无可用应用')),
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final c = AppColors.of(context);
     final isSend = record.direction == TransferDirection.sending;
+    final canOpen = !isSend &&
+        record.status == TransferStatus.completed &&
+        AppController.isOpenableSavedPath(record.savedPath);
+    final displayPath = record.savedPath == null
+        ? ''
+        : (isSend
+            ? record.savedPath!
+            : controller.formatDisplayPath(
+                record.savedPath,
+                fileName: record.fileName,
+              ));
+    final isFriendlyLocation = !isSend &&
+        (displayPath.startsWith('下载/') ||
+            displayPath.startsWith('相册/') ||
+            displayPath.startsWith('系统媒体库') ||
+            displayPath.startsWith('已选目录'));
 
-    return GlassCard(
-      radius: 18,
-      padding: const EdgeInsets.all(13),
-      margin: const EdgeInsets.only(bottom: 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Container(
-                width: 38,
-                height: 38,
-                decoration: BoxDecoration(
-                  color: c.glassSubtleFill,
-                  borderRadius: BorderRadius.circular(11),
-                  border: Border.all(color: c.border, width: 0.8),
+    return TactileTap(
+      enabled: canOpen,
+      onTap: canOpen ? () => _openFile(context) : null,
+      child: GlassCard(
+        radius: 18,
+        padding: const EdgeInsets.all(13),
+        margin: const EdgeInsets.only(bottom: 10),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                Container(
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    color: c.glassSubtleFill,
+                    borderRadius: BorderRadius.circular(11),
+                    border: Border.all(color: c.border, width: 0.8),
+                  ),
+                  child: Icon(
+                    _fileIcon(record.fileName),
+                    size: 19,
+                    color: isSend ? c.accent : c.online,
+                  ),
                 ),
-                child: Icon(
-                  _fileIcon(record.fileName),
-                  size: 19,
-                  color: isSend ? c.accent : c.online,
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        record.fileName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontWeight: FontWeight.w600,
+                          fontSize: 14,
+                          color: c.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        '${isSend ? "发往" : "来自"} ${record.peerName} · ${TransferRecord.formatBytes(record.totalBytes)}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 12, color: c.textSecondary),
+                      ),
+                    ],
+                  ),
                 ),
+                const SizedBox(width: 8),
+                switch (record.status) {
+                  TransferStatus.completed =>
+                    const QuietBadge(text: '已完成', success: true),
+                  TransferStatus.failed =>
+                    const QuietBadge(text: '失败', danger: true),
+                  TransferStatus.transferring => QuietBadge(
+                      text: '${(record.progress * 100).toStringAsFixed(0)}%',
+                      accent: true,
+                    ),
+                  _ => const QuietBadge(text: '等待中'),
+                },
+              ],
+            ),
+            if (record.status == TransferStatus.failed &&
+                record.errorMessage != null) ...[
+              const SizedBox(height: 6),
+              Text(
+                record.errorMessage!,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: c.danger),
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      record.fileName,
+            ],
+            if (displayPath.isNotEmpty &&
+                record.status == TransferStatus.completed) ...[
+              const SizedBox(height: 7),
+              Row(
+                children: [
+                  Icon(
+                    Icons.folder_outlined,
+                    size: 13.5,
+                    color: c.textTertiary,
+                  ),
+                  const SizedBox(width: 5),
+                  Expanded(
+                    child: Text(
+                      displayPath,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
-                        fontWeight: FontWeight.w600,
-                        fontSize: 14,
-                        color: c.textPrimary,
+                        fontSize: 11.5,
+                        fontFamily: isFriendlyLocation ? null : 'monospace',
+                        color: c.textSecondary,
                       ),
                     ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '${isSend ? "发往" : "来自"} ${record.peerName} · ${TransferRecord.formatBytes(record.totalBytes)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(fontSize: 12, color: c.textSecondary),
+                  ),
+                ],
+              ),
+            ],
+            if (canOpen) ...[
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  GlassButton(
+                    label: '打开',
+                    icon: Icons.open_in_new_rounded,
+                    compact: true,
+                    onTap: () => _openFile(context),
+                  ),
+                  const SizedBox(width: 8),
+                  if (Platform.isAndroid)
+                    GlassButton(
+                      label: '分享',
+                      icon: Icons.shortcut_rounded,
+                      primary: false,
+                      compact: true,
+                      onTap: () async {
+                        final ok = await controller.shareSavedFile(
+                          pathOrUri: record.savedPath!,
+                          fileName: record.fileName,
+                        );
+                        if (!ok && context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('无法调起系统分享')),
+                          );
+                        }
+                      },
+                    )
+                  else
+                    GlassButton(
+                      label: '所在目录',
+                      icon: Icons.folder_open_rounded,
+                      primary: false,
+                      compact: true,
+                      onTap: () async {
+                        final ok = await controller.openContainingFolder(
+                          record.savedPath,
+                        );
+                        if (!ok && context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('无法打开所在文件夹')),
+                          );
+                        }
+                      },
                     ),
-                  ],
+                ],
+              ),
+            ],
+            if (record.status == TransferStatus.transferring) ...[
+              const SizedBox(height: 10),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(999),
+                child: LinearProgressIndicator(
+                  value: record.progress,
+                  minHeight: 4,
+                  backgroundColor: c.glassSubtleFill,
                 ),
               ),
-              const SizedBox(width: 8),
-              switch (record.status) {
-                TransferStatus.completed =>
-                  const QuietBadge(text: '已完成', success: true),
-                TransferStatus.failed =>
-                  const QuietBadge(text: '失败', danger: true),
-                TransferStatus.transferring => QuietBadge(
-                    text: '${(record.progress * 100).toStringAsFixed(0)}%',
-                    accent: true,
-                  ),
-                _ => const QuietBadge(text: '等待中'),
-              },
             ],
-          ),
-          if (record.status == TransferStatus.failed &&
-              record.errorMessage != null) ...[
-            const SizedBox(height: 6),
-            Text(
-              record.errorMessage!,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(fontSize: 12, color: c.danger),
-            ),
           ],
-          if (record.savedPath != null &&
-              record.status == TransferStatus.completed) ...[
-            const SizedBox(height: 6),
-            Text(
-              record.savedPath!,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 11.5,
-                fontFamily: 'monospace',
-                color: c.textTertiary,
-              ),
-            ),
-          ],
-          if (record.status == TransferStatus.transferring) ...[
-            const SizedBox(height: 10),
-            ClipRRect(
-              borderRadius: BorderRadius.circular(999),
-              child: LinearProgressIndicator(
-                value: record.progress,
-                minHeight: 4,
-                backgroundColor: c.glassSubtleFill,
-              ),
-            ),
-          ],
-        ],
+        ),
       ),
     );
   }
