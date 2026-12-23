@@ -5,17 +5,17 @@
     android:gravity="center_vertical"
     android:orientation="horizontal"
     android:paddingStart="14dp"
-    android:paddingEnd="14dp"
-    android:paddingTop="12dp"
-    android:paddingBottom="12dp">
+    android:paddingEnd="12dp"
+    android:paddingTop="11dp"
+    android:paddingBottom="11dp">
 
     <ImageView
         android:id="@+id/offer_icon"
-        android:layout_width="44dp"
-        android:layout_height="44dp"
+        android:layout_width="40dp"
+        android:layout_height="40dp"
         android:background="@drawable/bg_notif_btn"
         android:contentDescription="文件图标"
-        android:padding="10dp"
+        android:padding="9dp"
         android:scaleType="centerInside"
         android:src="@drawable/ic_notif_file" />
 
@@ -23,8 +23,8 @@
         android:layout_width="0dp"
         android:layout_height="wrap_content"
         android:layout_weight="1"
-        android:layout_marginStart="12dp"
-        android:layout_marginEnd="10dp"
+        android:layout_marginStart="11dp"
+        android:layout_marginEnd="8dp"
         android:orientation="vertical">
 
         <TextView
@@ -34,7 +34,7 @@
             android:ellipsize="end"
             android:maxLines="1"
             android:textColor="@color/notif_title"
-            android:textSize="14.5sp"
+            android:textSize="14sp"
             android:textStyle="bold" />
 
         <TextView
@@ -48,24 +48,32 @@
             android:textSize="12sp" />
     </LinearLayout>
 
-    <ImageView
+    <TextView
         android:id="@+id/offer_btn_accept"
-        android:layout_width="42dp"
-        android:layout_height="42dp"
-        android:background="@drawable/bg_notif_btn_save"
-        android:contentDescription="接收文件"
-        android:padding="9dp"
-        android:scaleType="centerInside"
-        android:src="@drawable/ic_notif_accept" />
+        android:layout_width="wrap_content"
+        android:layout_height="38dp"
+        android:minWidth="56dp"
+        android:paddingStart="13dp"
+        android:paddingEnd="13dp"
+        android:gravity="center"
+        android:background="@drawable/bg_notif_pill_save"
+        android:text="接收"
+        android:textColor="@color/notif_icon_save"
+        android:textSize="13sp"
+        android:textStyle="bold" />
 
-    <ImageView
+    <TextView
         android:id="@+id/offer_btn_decline"
-        android:layout_width="42dp"
-        android:layout_height="42dp"
-        android:layout_marginStart="8dp"
-        android:background="@drawable/bg_notif_btn_danger"
-        android:contentDescription="忽略文件"
-        android:padding="9dp"
-        android:scaleType="centerInside"
-        android:src="@drawable/ic_notif_decline" />
+        android:layout_width="wrap_content"
+        android:layout_height="38dp"
+        android:minWidth="50dp"
+        android:layout_marginStart="6dp"
+        android:paddingStart="11dp"
+        android:paddingEnd="11dp"
+        android:gravity="center"
+        android:background="@drawable/bg_notif_pill_danger"
+        android:text="忽略"
+        android:textColor="@color/notif_icon_danger"
+        android:textSize="13sp"
+        android:textStyle="bold" />
 </LinearLayout>

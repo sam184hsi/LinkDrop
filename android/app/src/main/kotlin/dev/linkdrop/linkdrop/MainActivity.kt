@@ -55,6 +55,29 @@ class MainActivity : FlutterActivity() {
         @Volatile
         private var activeChannel: MethodChannel? = null
         private val staticMainHandler = Handler(Looper.getMainLooper())
+        private val eventNotifCounter = AtomicInteger(
+            (((System.currentTimeMillis() / 1000L) % 20000L).toInt()) + 2000
+        )
+        private val pendingOfferDecisionsLock = Any()
+        private val pendingOfferDecisions = ArrayDeque<Map<String, Any>>()
+
+        private fun enqueueOfferDecision(payload: Map<String, Any>) {
+            synchronized(pendingOfferDecisionsLock) {
+                pendingOfferDecisions.addLast(payload)
+                while (pendingOfferDecisions.size > 32) {
+                    pendingOfferDecisions.removeFirst()
+                }
+            }
+        }
+
+        fun drainPendingOfferDecisions(): List<Map<String, Any>> {
+            synchronized(pendingOfferDecisionsLock) {
+                if (pendingOfferDecisions.isEmpty()) return emptyList()
+                val copy = pendingOfferDecisions.toList()
+                pendingOfferDecisions.clear()
+                return copy
+            }
+        }
 
         fun notifyQuickClipboardPushed(text: String, sha256: String, timestampMs: Long) {
             staticMainHandler.post {
@@ -108,14 +131,58 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        fun notifyFileOfferDecision(offerId: String, accepted: Boolean) {
+        fun notifyFileOfferDecision(
+            offerId: String,
+            accepted: Boolean,
+            fileName: String = "",
+            onDispatched: (() -> Unit)? = null
+        ) {
+            val payload = mapOf<String, Any>(
+                "offerId" to offerId,
+                "accepted" to accepted,
+                "fileName" to fileName
+            )
             staticMainHandler.post {
+                val ch = activeChannel
+                if (ch == null) {
+                    enqueueOfferDecision(payload)
+                    onDispatched?.invoke()
+                    return@post
+                }
+                var finished = false
+                fun finishOnce() {
+                    if (!finished) {
+                        finished = true
+                        onDispatched?.invoke()
+                    }
+                }
                 try {
-                    activeChannel?.invokeMethod(
+                    ch.invokeMethod(
                         "onFileOfferDecision",
-                        mapOf("offerId" to offerId, "accepted" to accepted)
+                        payload,
+                        object : MethodChannel.Result {
+                            override fun success(result: Any?) {
+                                finishOnce()
+                            }
+
+                            override fun error(
+                                errorCode: String,
+                                errorMessage: String?,
+                                errorDetails: Any?
+                            ) {
+                                enqueueOfferDecision(payload)
+                                finishOnce()
+                            }
+
+                            override fun notImplemented() {
+                                enqueueOfferDecision(payload)
+                                finishOnce()
+                            }
+                        }
                     )
                 } catch (_: Exception) {
+                    enqueueOfferDecision(payload)
+                    finishOnce()
                 }
             }
         }
@@ -126,7 +193,6 @@ class MainActivity : FlutterActivity() {
     private var pendingPickFilesResult: MethodChannel.Result? = null
     private var pendingInitialShare: Map<String, Any?>? = null
     private var flutterReadyForShares = false
-    private val eventNotifCounter = AtomicInteger(2000)
 
     private val ioExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -296,6 +362,9 @@ class MainActivity : FlutterActivity() {
                     val subtitle = call.argument<String>("subtitle") ?: fileName
                     val notifId = showFileOfferNotification(offerId, title, fileName, subtitle)
                     result.success(notifId)
+                }
+                "consumePendingOfferDecisions" -> {
+                    result.success(drainPendingOfferDecisions())
                 }
                 "cancelNotificationNative" -> {
                     val notifId = call.argument<Int>("notifId") ?: -1
@@ -1077,6 +1146,7 @@ class MainActivity : FlutterActivity() {
 
             val acceptIntent = Intent(this, ImageActionReceiver::class.java).apply {
                 action = ImageActionReceiver.ACTION_ACCEPT_FILE_OFFER
+                data = Uri.parse("linkdrop://file-offer/accept/${Uri.encode(offerId)}/$notifId")
                 putExtra(ImageActionReceiver.EXTRA_NOTIF_ID, notifId)
                 putExtra(ImageActionReceiver.EXTRA_OFFER_ID, offerId)
                 putExtra(ImageActionReceiver.EXTRA_FILE_NAME, fileName)
@@ -1085,6 +1155,7 @@ class MainActivity : FlutterActivity() {
 
             val declineIntent = Intent(this, ImageActionReceiver::class.java).apply {
                 action = ImageActionReceiver.ACTION_DECLINE_FILE_OFFER
+                data = Uri.parse("linkdrop://file-offer/decline/${Uri.encode(offerId)}/$notifId")
                 putExtra(ImageActionReceiver.EXTRA_NOTIF_ID, notifId)
                 putExtra(ImageActionReceiver.EXTRA_OFFER_ID, offerId)
                 putExtra(ImageActionReceiver.EXTRA_FILE_NAME, fileName)
@@ -1110,7 +1181,7 @@ class MainActivity : FlutterActivity() {
                 .setContentTitle(title)
                 .setContentText(subtitle)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
-                .setAutoCancel(true)
+                .setAutoCancel(false)
                 .setOnlyAlertOnce(false)
                 .setGroup("linkdrop_file_offer_$notifId")
                 .setGroupAlertBehavior(Notification.GROUP_ALERT_ALL)
@@ -1118,6 +1189,11 @@ class MainActivity : FlutterActivity() {
                 .setCustomContentView(view)
                 .setCustomBigContentView(view)
                 .setCustomHeadsUpContentView(view)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                builder
+                    .addAction(Notification.Action.Builder(null, "接收", acceptPi).build())
+                    .addAction(Notification.Action.Builder(null, "忽略", declinePi).build())
+            }
 
             nm.notify(notifId, builder.build())
         } catch (_: Exception) {

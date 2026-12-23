@@ -61,7 +61,8 @@ class AppController extends ChangeNotifier {
   StreamSubscription<({List<String> refs, String? mediaUri})>?
       _tempImageKeptSub;
   StreamSubscription<int>? _imageMuteSub;
-  StreamSubscription<({String offerId, bool accepted})>? _fileOfferDecisionSub;
+  StreamSubscription<({String offerId, bool accepted, String? fileName})>?
+      _fileOfferDecisionSub;
   Timer? _probeTimer;
   Timer? _desktopClipTimer;
   Timer? _muteTickTimer;
@@ -197,6 +198,7 @@ class AppController extends ChangeNotifier {
   final List<ClipboardEntry> _clipboardHistory = [];
   final List<IncomingFileOffer> _pendingFileOffers = [];
   final Map<String, int> _offerNotifIds = {};
+  final Map<String, String> _supersededOfferIds = {};
   final Map<String, TransferSpeedTracker> _transferSpeedTrackers = {};
   final Map<String, String> _offerToTransferId = {};
   final Map<String, HubPeerInfo> _hubPeers = {};
@@ -411,9 +413,9 @@ class AppController extends ChangeNotifier {
     });
     _fileOfferDecisionSub = _nativeBridge.onFileOfferDecision.listen((ev) {
       if (ev.accepted) {
-        unawaited(acceptFileOffer(ev.offerId));
+        unawaited(acceptFileOffer(ev.offerId, fileName: ev.fileName));
       } else {
-        declineFileOffer(ev.offerId);
+        declineFileOffer(ev.offerId, fileName: ev.fileName);
       }
     });
     _muteTickTimer = Timer.periodic(const Duration(seconds: 30), (_) {
@@ -426,6 +428,7 @@ class AppController extends ChangeNotifier {
     });
     unawaited(_syncNativeQuickPush());
     unawaited(_syncNativeImagePolicy());
+    unawaited(_drainPendingOfferDecisions());
 
     final initialShare = await _nativeBridge.consumeInitialShare();
     if (initialShare != null && !initialShare.isEmpty) {
@@ -868,7 +871,20 @@ class AppController extends ChangeNotifier {
       }
     }
     _reverseWs?.reconnectNow();
+    unawaited(_drainPendingOfferDecisions());
     unawaited(refreshAllDevices());
+  }
+
+  Future<void> _drainPendingOfferDecisions() async {
+    if (!Platform.isAndroid) return;
+    final pending = await _nativeBridge.consumePendingOfferDecisions();
+    for (final ev in pending) {
+      if (ev.accepted) {
+        unawaited(acceptFileOffer(ev.offerId, fileName: ev.fileName));
+      } else {
+        declineFileOffer(ev.offerId, fileName: ev.fileName);
+      }
+    }
   }
 
   Future<void> addOrUpdateDevice(
@@ -1768,9 +1784,31 @@ class AppController extends ChangeNotifier {
     await updateSettings(settings.copyWith(imageMuteUntilMs: 0));
   }
 
+  String _resolveOfferIdAlias(String offerId) {
+    var current = offerId;
+    for (var depth = 0; depth < 8; depth++) {
+      final next = _supersededOfferIds[current];
+      if (next == null || next == current) break;
+      current = next;
+    }
+    return current;
+  }
+
+  int _findPendingOfferIndex(String offerId, {String? fileName}) {
+    final resolved = _resolveOfferIdAlias(offerId);
+    final exact = _pendingFileOffers.indexWhere(
+      (o) => o.offerId == resolved || o.offerId == offerId,
+    );
+    if (exact >= 0) return exact;
+    if (fileName != null && fileName.isNotEmpty) {
+      return _pendingFileOffers.indexWhere((o) => o.fileName == fileName);
+    }
+    return -1;
+  }
+
   Future<void> _handleIncomingFileOffer(IncomingFileOffer offer) async {
     // Deduplicate both by offerId and by identical already-pending file from the same sender.
-    final dupIds = _pendingFileOffers
+    final dupOffers = _pendingFileOffers
         .where(
           (o) =>
               o.offerId == offer.offerId ||
@@ -1778,18 +1816,34 @@ class AppController extends ChangeNotifier {
                   o.fileName == offer.fileName &&
                   o.fileSize == offer.fileSize),
         )
-        .map((o) => o.offerId)
         .toList();
-    for (final oldId in dupIds) {
-      final oldNotif = _offerNotifIds.remove(oldId);
+    int? preservedNotifId;
+    for (final old in dupOffers) {
+      if (old.offerId != offer.offerId) {
+        _supersededOfferIds[old.offerId] = offer.offerId;
+        while (_supersededOfferIds.length > 64) {
+          _supersededOfferIds.remove(_supersededOfferIds.keys.first);
+        }
+      }
+      final oldNotif = _offerNotifIds.remove(old.offerId);
       if (oldNotif != null) {
-        unawaited(_nativeBridge.cancelNotificationNative(oldNotif));
+        // Keep the existing notification intact when an identical offer arrives
+        // again so we never cancel it out from under the user's thumb.
+        if (preservedNotifId == null) {
+          preservedNotifId = oldNotif;
+        } else {
+          unawaited(_nativeBridge.cancelNotificationNative(oldNotif));
+        }
       }
     }
+    final dupIds = dupOffers.map((o) => o.offerId).toSet();
     _pendingFileOffers.removeWhere((o) => dupIds.contains(o.offerId));
     _pendingFileOffers.insert(0, offer);
     if (_pendingFileOffers.length > 20) {
       _pendingFileOffers.removeRange(20, _pendingFileOffers.length);
+    }
+    if (preservedNotifId != null) {
+      _offerNotifIds[offer.offerId] = preservedNotifId;
     }
     notifyListeners();
 
@@ -1803,7 +1857,7 @@ class AppController extends ChangeNotifier {
       return;
     }
 
-    if (Platform.isAndroid) {
+    if (Platform.isAndroid && preservedNotifId == null) {
       final fromLabel =
           offer.senderName.isNotEmpty ? offer.senderName : '对方';
       final prefix = offer.clipKind == 'clipboard_file'
@@ -1821,11 +1875,12 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  Future<void> acceptFileOffer(String offerId) async {
-    final idx = _pendingFileOffers.indexWhere((o) => o.offerId == offerId);
+  Future<void> acceptFileOffer(String offerId, {String? fileName}) async {
+    final idx = _findPendingOfferIndex(offerId, fileName: fileName);
     if (idx < 0) return;
     final offer = _pendingFileOffers.removeAt(idx);
-    final notifId = _offerNotifIds.remove(offerId);
+    final notifId =
+        _offerNotifIds.remove(offer.offerId) ?? _offerNotifIds.remove(offerId);
     if (notifId != null) {
       unawaited(_nativeBridge.cancelNotificationNative(notifId));
     }
@@ -1967,16 +2022,16 @@ class AppController extends ChangeNotifier {
     );
   }
 
-  void declineFileOffer(String offerId) {
-    final before = _pendingFileOffers.length;
-    _pendingFileOffers.removeWhere((o) => o.offerId == offerId);
-    final notifId = _offerNotifIds.remove(offerId);
+  void declineFileOffer(String offerId, {String? fileName}) {
+    final idx = _findPendingOfferIndex(offerId, fileName: fileName);
+    if (idx < 0) return;
+    final offer = _pendingFileOffers.removeAt(idx);
+    final notifId =
+        _offerNotifIds.remove(offer.offerId) ?? _offerNotifIds.remove(offerId);
     if (notifId != null) {
       unawaited(_nativeBridge.cancelNotificationNative(notifId));
     }
-    if (_pendingFileOffers.length != before) {
-      notifyListeners();
-    }
+    notifyListeners();
   }
 
   Future<bool> copyFilesToClipboard(

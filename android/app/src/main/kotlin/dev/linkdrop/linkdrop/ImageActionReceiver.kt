@@ -126,7 +126,17 @@ class ImageActionReceiver : BroadcastReceiver() {
             ACTION_ACCEPT_FILE_OFFER -> {
                 val offerId = intent.getStringExtra(EXTRA_OFFER_ID) ?: return
                 val fileName = intent.getStringExtra(EXTRA_FILE_NAME) ?: "文件"
-                MainActivity.notifyFileOfferDecision(offerId, accepted = true)
+                val pending = goAsync()
+                MainActivity.notifyFileOfferDecision(
+                    offerId = offerId,
+                    accepted = true,
+                    fileName = fileName
+                ) {
+                    try {
+                        pending.finish()
+                    } catch (_: Exception) {
+                    }
+                }
                 mainHandler.post {
                     Toast.makeText(appCtx, "正在接收 $fileName...", Toast.LENGTH_SHORT).show()
                 }
@@ -134,7 +144,17 @@ class ImageActionReceiver : BroadcastReceiver() {
             ACTION_DECLINE_FILE_OFFER -> {
                 val offerId = intent.getStringExtra(EXTRA_OFFER_ID) ?: return
                 val fileName = intent.getStringExtra(EXTRA_FILE_NAME) ?: "文件"
-                MainActivity.notifyFileOfferDecision(offerId, accepted = false)
+                val pending = goAsync()
+                MainActivity.notifyFileOfferDecision(
+                    offerId = offerId,
+                    accepted = false,
+                    fileName = fileName
+                ) {
+                    try {
+                        pending.finish()
+                    } catch (_: Exception) {
+                    }
+                }
                 mainHandler.post {
                     Toast.makeText(appCtx, "已忽略 $fileName", Toast.LENGTH_SHORT).show()
                 }

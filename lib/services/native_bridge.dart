@@ -38,7 +38,7 @@ class NativeBridge {
       _tempImageKeptController = StreamController.broadcast();
   final StreamController<int> _imageMuteChangedController =
       StreamController<int>.broadcast();
-  final StreamController<({String offerId, bool accepted})>
+  final StreamController<({String offerId, bool accepted, String? fileName})>
       _fileOfferDecisionController = StreamController.broadcast();
 
   Stream<IncomingSharePayload> get onIncomingShare => _shareController.stream;
@@ -49,8 +49,8 @@ class NativeBridge {
   Stream<({List<String> refs, String? mediaUri})> get onTempImageKept =>
       _tempImageKeptController.stream;
   Stream<int> get onImageMuteChanged => _imageMuteChangedController.stream;
-  Stream<({String offerId, bool accepted})> get onFileOfferDecision =>
-      _fileOfferDecisionController.stream;
+  Stream<({String offerId, bool accepted, String? fileName})>
+      get onFileOfferDecision => _fileOfferDecisionController.stream;
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     if (call.method == 'onShareReceived') {
@@ -102,12 +102,14 @@ class NativeBridge {
       if (args is Map) {
         final offerId = args['offerId'] as String?;
         final accepted = args['accepted'] == true;
+        final fileName = args['fileName'] as String?;
         if (offerId != null && offerId.isNotEmpty) {
           _fileOfferDecisionController.add(
-            (offerId: offerId, accepted: accepted),
+            (offerId: offerId, accepted: accepted, fileName: fileName),
           );
         }
       }
+      return true;
     }
   }
 
@@ -420,6 +422,33 @@ class NativeBridge {
         'notifId': notifId,
       });
     } catch (_) {}
+  }
+
+  /// Drains any notification Accept/Decline actions queued while Flutter's
+  /// MethodChannel was detached or resuming in the background.
+  Future<List<({String offerId, bool accepted, String? fileName})>>
+      consumePendingOfferDecisions() async {
+    if (!Platform.isAndroid) return const [];
+    try {
+      final raw = await _channel.invokeListMethod<dynamic>(
+        'consumePendingOfferDecisions',
+      );
+      if (raw == null || raw.isEmpty) return const [];
+      final out = <({String offerId, bool accepted, String? fileName})>[];
+      for (final item in raw) {
+        if (item is Map) {
+          final offerId = item['offerId'] as String?;
+          final accepted = item['accepted'] == true;
+          final fileName = item['fileName'] as String?;
+          if (offerId != null && offerId.isNotEmpty) {
+            out.add((offerId: offerId, accepted: accepted, fileName: fileName));
+          }
+        }
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    }
   }
 
   /// Shows a custom pill-style floating notification on Android with right-aligned
