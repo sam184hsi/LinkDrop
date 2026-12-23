@@ -1154,5 +1154,59 @@ void main() {
       expect(dlRes.bytesReceived, payloadBytes.length);
       expect(await dstPhoto.readAsBytes(), payloadBytes);
     });
+
+    test('RichClipboardService recovers file copies stripped to plain text by RustDesk', () async {
+      final dir = await Directory.systemTemp.createTemp('linkdrop_rclip_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final pdf = File(p.join(dir.path, 'report_2026.pdf'));
+      await pdf.writeAsBytes([0x25, 0x50, 0x44, 0x46, 0x2d]);
+
+      final svc = RichClipboardService();
+
+      // 1. Native text/uri-list file copy signature
+      final directSnap = await svc.parseReaderJsonForTest({
+        'kind': 'files',
+        'files': [pdf.path],
+      });
+      expect(directSnap.kind, RichClipboardKind.files);
+
+      // 2. RustDesk strips text/uri-list and leaves plain local path + dyn.com.rustdesk.owner
+      final rustDeskSnap = await svc.parseReaderJsonForTest({
+        'kind': 'text',
+        'text': pdf.path,
+        'targets': ['UTF8_STRING', 'text/plain;charset=utf-8', 'dyn.com.rustdesk.owner'],
+      });
+      expect(rustDeskSnap.kind, RichClipboardKind.files);
+      expect(rustDeskSnap.filePaths, [pdf.path]);
+      expect(rustDeskSnap.signature, directSnap.signature);
+
+      // 3. Plain path copied in a terminal (no remote clipboard owner) stays text
+      final terminalSnap = await svc.parseReaderJsonForTest({
+        'kind': 'text',
+        'text': pdf.path,
+        'targets': ['UTF8_STRING', 'text/plain'],
+      });
+      expect(terminalSnap.kind, RichClipboardKind.text);
+      expect(terminalSnap.text, pdf.path);
+
+      // 4. Normal text even with RustDesk owner stays text
+      final normalRustDeskText = await svc.parseReaderJsonForTest({
+        'kind': 'text',
+        'text': 'hello from rustdesk',
+        'targets': ['UTF8_STRING', 'dyn.com.rustdesk.owner'],
+      });
+      expect(normalRustDeskText.kind, RichClipboardKind.text);
+
+      // 5. Explicit file:// URI pointing to existing local file recovers as files
+      final uriSnap = await svc.parseReaderJsonForTest({
+        'kind': 'text',
+        'text': Uri.file(pdf.path).toString(),
+        'targets': ['UTF8_STRING'],
+      });
+      expect(uriSnap.kind, RichClipboardKind.files);
+      expect(uriSnap.filePaths, [pdf.path]);
+    });
   });
 }

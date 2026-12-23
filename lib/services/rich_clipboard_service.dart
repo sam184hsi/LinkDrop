@@ -338,6 +338,17 @@ class RichClipboardService {
       if (res.exitCode == 0) {
         final text = res.stdout.toString();
         if (text.isNotEmpty) {
+          final recovered = extractLocalFilePathsFromText(
+            text,
+            allowPlainAbsolutePaths: _hasRemoteClipboardOwner(types.toList()),
+          );
+          if (recovered.isNotEmpty) {
+            return RichClipboardSnapshot(
+              kind: RichClipboardKind.files,
+              signature: await computeFileListSignature(recovered),
+              filePaths: recovered,
+            );
+          }
           return RichClipboardSnapshot(
             kind: RichClipboardKind.text,
             signature: sha256.convert(utf8.encode(text)).toString(),
@@ -434,6 +445,68 @@ if ([System.Windows.Forms.Clipboard]::ContainsText()) {
     return RichClipboardSnapshot.empty;
   }
 
+  static bool _hasRemoteClipboardOwner(List<String> targets) {
+    for (final raw in targets) {
+      final t = raw.toLowerCase();
+      if (t.contains('rustdesk') ||
+          t.contains('todesk') ||
+          t.contains('anydesk')) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /// Extracts existing local file paths from clipboard text when either:
+  /// - Every non-empty line is a `file://` URI pointing to an existing local file, or
+  /// - [allowPlainAbsolutePaths] is true (e.g. a remote-desktop clipboard daemon
+  ///   such as RustDesk stripped `text/uri-list` and left plain local file paths).
+  ///
+  /// Uses a strict all-or-nothing rule so normal prose/commands are never
+  /// misclassified as file transfers.
+  static List<String> extractLocalFilePathsFromText(
+    String raw, {
+    bool allowPlainAbsolutePaths = false,
+  }) {
+    final lines = raw
+        .split(RegExp(r'[\r\n]+'))
+        .map((e) => e.trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    if (lines.isEmpty || lines.length > 32) return const [];
+
+    final out = <String>[];
+    for (var line in lines) {
+      if (line.startsWith('file://')) {
+        try {
+          final path = Uri.parse(line).toFilePath();
+          if (!File(path).existsSync()) return const [];
+          out.add(path);
+          continue;
+        } catch (_) {
+          return const [];
+        }
+      }
+      if (!allowPlainAbsolutePaths) return const [];
+      if ((line.startsWith('"') && line.endsWith('"') && line.length > 2) ||
+          (line.startsWith("'") && line.endsWith("'") && line.length > 2)) {
+        line = line.substring(1, line.length - 1);
+      }
+      final looksAbsolute =
+          line.startsWith('/') || RegExp(r'^[A-Za-z]:[\\/]').hasMatch(line);
+      if (!looksAbsolute || !File(line).existsSync()) {
+        return const [];
+      }
+      out.add(line);
+    }
+    return out;
+  }
+
+  Future<RichClipboardSnapshot> parseReaderJsonForTest(
+    Map<String, dynamic> data,
+  ) =>
+      _parseReaderJson(data);
+
   Future<RichClipboardSnapshot> _parseReaderJson(
     Map<String, dynamic> data,
   ) async {
@@ -469,6 +542,21 @@ if ([System.Windows.Forms.Clipboard]::ContainsText()) {
     if (kind == 'text') {
       final text = data['text'] as String? ?? '';
       if (text.isEmpty) return RichClipboardSnapshot.empty;
+      final targets = (data['targets'] as List?)
+              ?.whereType<String>()
+              .toList() ??
+          const <String>[];
+      final recoveredFiles = extractLocalFilePathsFromText(
+        text,
+        allowPlainAbsolutePaths: _hasRemoteClipboardOwner(targets),
+      );
+      if (recoveredFiles.isNotEmpty) {
+        return RichClipboardSnapshot(
+          kind: RichClipboardKind.files,
+          signature: await computeFileListSignature(recoveredFiles),
+          filePaths: recoveredFiles,
+        );
+      }
       return RichClipboardSnapshot(
         kind: RichClipboardKind.text,
         signature: sha256.convert(utf8.encode(text)).toString(),
@@ -605,19 +693,22 @@ def read_atom_bytes(atom_name):
     return data
 
 # 1. Copied files (Nautilus / Dolphin / Thunar / VSCode)
-if 'text/uri-list' in target_set or 'x-special/gnome-copied-files' in target_set:
-    raw = read_atom_bytes('text/uri-list') or read_atom_bytes('x-special/gnome-copied-files')
-    if raw:
-        files = []
-        for line in raw.decode('utf-8', 'ignore').splitlines():
-            line = line.strip()
-            if line.startswith('file://'):
-                p = unquote(urlparse(line).path)
-                if os.path.isfile(p):
-                    files.append(p)
-        if files:
-            print(json.dumps({'kind': 'files', 'files': files}))
-            sys.exit(0)
+files = []
+for uri_atom in ('text/uri-list', 'x-special/gnome-copied-files'):
+    if uri_atom not in target_set:
+        continue
+    raw = read_atom_bytes(uri_atom)
+    if not raw:
+        continue
+    for line in raw.decode('utf-8', 'ignore').splitlines():
+        line = line.strip()
+        if line.startswith('file://'):
+            p = unquote(urlparse(line).path)
+            if os.path.isfile(p) and p not in files:
+                files.append(p)
+    if files:
+        print(json.dumps({'kind': 'files', 'files': files}))
+        sys.exit(0)
 
 # 2. Copied screenshot / image
 for mime in ('image/png', 'image/jpeg', 'image/webp'):
@@ -650,7 +741,7 @@ if not text:
                     break
 
 if text:
-    print(json.dumps({'kind': 'text', 'text': text}))
+    print(json.dumps({'kind': 'text', 'text': text, 'targets': targets}))
     sys.exit(0)
 
 print(json.dumps({'kind': 'empty'}))
