@@ -1,18 +1,31 @@
 # LinkDrop
 
-基于 **Tailscale 虚拟局域网 / 本地局域网** 的 Flutter 全端跨设备互联工具（Android / iOS / Windows / macOS / Linux）。
+**简体中文** | [English](README.en.md)
+
+基于 **Tailscale 虚拟局域网 / 本地局域网** 的 Flutter 全端跨设备互联工具（Android / Linux / Windows / macOS / iOS）。
 
 ## 核心特性
 
-- **富媒体跨端剪贴板（文字 + 截图/图片 + 复制的文件 ≤50MB）**：
-  - 电脑端内置跨平台原生剪贴板引擎（Linux GTK3 / Wayland、Windows PowerShell WinForms、macOS osascript），支持网页复制、文本框 `Ctrl+C`、截图自动推送以及文件管理器复制文件自动同步。
+- **富媒体跨端剪贴板（文字 + 截图/图片 + 复制的文件 ≤ 50 MB）**：
+  - 电脑端内置免依赖原生剪贴板引擎（Linux X11 GTK3 / Wayland、Windows PowerShell WinForms、macOS osascript），支持网页复制按钮、文本框 `Ctrl+C`、截图自动推送以及文件管理器复制文件自动同步。
   - 手机端收到电脑截图后自动入系统相册（`Pictures/LinkDrop`，微信点 `+` 秒弹「你可能要发送的图片」），并弹出自定义全宽悬浮卡片，右侧提供 **分享箭头 / 永久保存 / 删除** 三个快捷按钮。
-- **临时截图智能清理**：支持 **「分享后自动删除」**（仅在真正选定分享目标后清理，取消不误删）与 **「临时截图保留上限」**（默认保留最近 10 张，可调 5/10/20/50/不限）；点击「保存」即可永久保留到本地相册，不受上限和分享删除影响。
-- **安卓系统「分享菜单」+ 快捷磁贴**：在相册、微信文件里点 **「分享 → LinkDrop」** 秒发到电脑；支持控制中心磁贴 / 常驻通知一键反向推送手机剪贴板。
-- **Android SAF 目录持久化保存（免 Root）**：通过系统目录选择器（`ACTION_OPEN_DOCUMENT_TREE`）将接收文件直接写入 `Download` 等自定义目录，完全适配 Android 11–15+。
-- **按设备精细权限控制 & 暖灰毛玻璃全端 UI**：为每台设备独立配置「允许收文件 / 发出剪贴板 / 接收剪贴板」，桌面端自带毛玻璃侧边栏，移动端采用底部悬浮胶囊导航。
-- **Tailscale 原生友好**：桌面端支持一键读取本机 `tailscale status --json` 导入设备列表；跨端支持 `linkdrop://pair?...` 一键双向配对与 Token 校验。
-- **纯 Dart 流式传输内核**：大文件/视频流式分块读写，不爆内存；同时提供独立命令行 + 本地 Web 控制台 `bin/linkdrop_server.dart`。
+- **文件接收先询问、后下载（零误传流量）**：
+  - 电脑复制或发来文件时先发送轻量元数据通知（`POST /api/v1/files/offer`），手机通知栏弹出 **接收 / 忽略** 快捷卡片，点击「接收」后才开始流式拉取（可在设置中切换）。
+- **临时截图智能清理与免打扰**：
+  - 支持 **「分享后自动删除」**（仅在真正选定分享目标后清理，取消分享不误删）与 **「临时截图保留上限」**（默认保留最近 10 张，可调 `5 / 10 / 20 / 50 / 不限`）；点击「保存」即可永久保留到本地相册，不受上限与分享删除影响。
+  - 弹窗「删除」菜单支持 **截图免打扰**（未来 `10 分钟 / 30 分钟 / 60 分钟 / 一天` 内暂停接收电脑截图），在软件内可随时一键取消限制。
+- **安卓系统深度集成（免 Root）**：
+  - **系统分享菜单**：在相册、微信文件里点 **「分享 → LinkDrop」** 秒发到电脑。
+  - **任意应用选字直推（`ACTION_PROCESS_TEXT`）**：在浏览器、备忘录等任意应用长按选中文字，点浮窗菜单的 **「推给电脑」** 0.2 秒直发电脑，无需切换应用。
+  - **快捷磁贴 + 常驻通知一键推送**：支持下拉控制中心磁贴 / 点击常驻通知反向推送手机剪贴板，切回前台自动补推。
+  - **SAF 目录持久化保存**：通过系统目录选择器（`ACTION_OPEN_DOCUMENT_TREE`）直接写入 `Download` 等自定义目录，适配 Android 11–15+。
+- **三层防回环保护**：
+  - 软件内点击复制不触发再广播；Linux GTK3 写入采用 X11 同步 + `READY` 握手与代数锁；按来源设备追踪文本/图片/文件，自动同步绝不将收到的内容反弹回原发送设备。
+- **按设备精细权限控制 & 暖灰毛玻璃全端 UI**：
+  - 为每台设备独立配置「允许收文件 / 发出剪贴板 / 接收剪贴板」，桌面端采用毛玻璃侧边栏，移动端采用底部悬浮胶囊导航。
+- **Tailscale 原生友好 & 纯 Dart 流式传输内核**：
+  - 桌面端支持一键读取本机 `tailscale status --json` 导入设备；支持 `linkdrop://pair?...` 一键双向配对与 Token 校验。
+  - 通过「传输」页或系统分享发送大文件不限大小、流式分块读写不爆内存；同时提供独立命令行 + 本地 Web 控制台 `bin/linkdrop_server.dart`。
 
 ## 快速开始
 
@@ -38,8 +51,16 @@ sudo apt install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
 flutter build linux --release
 ```
 
-### 4. 全平台自动构建（GitHub Actions）
-已内置 `.github/workflows/build.yml`，推送到 GitHub 后自动构建 **Android APK / Linux / Windows / macOS / iOS**。
+### 4. 构建 Windows 桌面端
+```powershell
+flutter pub get
+flutter build windows --release
+```
+
+### 5. 全平台自动构建（GitHub Actions）
+已内置 [`.github/workflows/build.yml`](.github/workflows/build.yml)：
+- 每次推送到 `main`：自动运行静态检查与单元测试，并构建 **Android APK / Linux / Windows**；
+- 手动触发（`workflow_dispatch`）或推送版本 tag（`v*`）：额外构建 **macOS / iOS（未签名）**。
 
 ## 端口与防火墙说明
 默认监听 **`TCP 53320`**（可在设置中修改）：
