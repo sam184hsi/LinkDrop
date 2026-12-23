@@ -197,6 +197,8 @@ class AppController extends ChangeNotifier {
   final List<ClipboardEntry> _clipboardHistory = [];
   final List<IncomingFileOffer> _pendingFileOffers = [];
   final Map<String, int> _offerNotifIds = {};
+  final Map<String, TransferSpeedTracker> _transferSpeedTrackers = {};
+  final Map<String, String> _offerToTransferId = {};
   final Map<String, HubPeerInfo> _hubPeers = {};
   final Set<String> _directOnlinePeerIds = {};
   IncomingSharePayload? _pendingShare;
@@ -314,6 +316,7 @@ class AppController extends ChangeNotifier {
       onFileProgress: _handleIncomingFileProgress,
       onFileCompleted: _handleIncomingFileCompleted,
       onFileOfferReceived: _handleIncomingFileOffer,
+      onOfferDownloadProgress: _handleOfferDownloadProgress,
       onClipboardReceived: _handleIncomingClipboard,
       onPeerPaired: _handleIncomingPair,
       onPeerWsConnectionChanged: _handlePeerWsConnectionChanged,
@@ -1162,11 +1165,13 @@ class AppController extends ChangeNotifier {
             'type': 'file_offer',
             'payload': offer.toJson(),
           })) {
+        _offerToTransferId[offerId] = transferId;
         _updateTransfer(
           transferId,
-          transferredBytes: totalBytes,
-          status: TransferStatus.completed,
-          savedPath: '已通过反向通道通知 ${target.name}，等待确认接收',
+          transferredBytes: 0,
+          status: TransferStatus.pending,
+          savedPath: '已通知 ${target.name}，等待对方点击接收',
+          recordFinalSpeed: false,
         );
         return FileUploadResult(
           ok: true,
@@ -1179,11 +1184,13 @@ class AppController extends ChangeNotifier {
         final offerRes =
             await _client.sendFileOffer(target: target, offer: offer);
         if (offerRes.ok) {
+          _offerToTransferId[offerId] = transferId;
           _updateTransfer(
             transferId,
-            transferredBytes: totalBytes,
-            status: TransferStatus.completed,
-            savedPath: '已推送通知到 ${target.name}，等待确认接收',
+            transferredBytes: 0,
+            status: TransferStatus.pending,
+            savedPath: '已推送通知到 ${target.name}，等待对方点击接收',
+            recordFinalSpeed: false,
           );
           return FileUploadResult(
             ok: true,
@@ -2889,6 +2896,33 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
+  void _handleOfferDownloadProgress({
+    required String offerId,
+    required String fileName,
+    required int sentBytes,
+    required int totalBytes,
+    required bool completed,
+  }) {
+    final transferId = _offerToTransferId[offerId];
+    if (transferId == null) return;
+    if (completed) {
+      _offerToTransferId.remove(offerId);
+      _updateTransfer(
+        transferId,
+        transferredBytes: sentBytes > 0 ? sentBytes : totalBytes,
+        status: TransferStatus.completed,
+        savedPath: '对方已接收完成',
+      );
+      return;
+    }
+    _updateTransfer(
+      transferId,
+      transferredBytes: sentBytes,
+      status: TransferStatus.transferring,
+      resetSpeedTracker: sentBytes == 0,
+    );
+  }
+
   void _handleIncomingFileProgress({
     required String transferId,
     required String fileName,
@@ -2905,6 +2939,15 @@ class AppController extends ChangeNotifier {
 
     final idx = _transfers.indexWhere((t) => t.id == transferId);
     if (idx < 0) {
+      final tracker = TransferSpeedTracker();
+      if (status == TransferStatus.transferring) {
+        _transferSpeedTrackers[transferId] = tracker;
+      }
+      final bps = status == TransferStatus.transferring
+          ? tracker.recordProgress(receivedBytes)
+          : (status == TransferStatus.completed
+              ? tracker.finish(receivedBytes).averageBps
+              : 0.0);
       _upsertTransfer(
         TransferRecord(
           id: transferId,
@@ -2913,6 +2956,7 @@ class AppController extends ChangeNotifier {
           direction: TransferDirection.receiving,
           totalBytes: totalBytes,
           transferredBytes: receivedBytes,
+          bytesPerSecond: bps,
           status: status,
           savedPath: savedPath,
           errorMessage: error,
@@ -2920,20 +2964,24 @@ class AppController extends ChangeNotifier {
         ),
       );
     } else {
-      _transfers[idx] = _transfers[idx].copyWith(
+      _updateTransfer(
+        transferId,
         transferredBytes: receivedBytes,
         status: status,
         savedPath: savedPath,
         errorMessage: error,
       );
-      notifyListeners();
     }
   }
 
   void _upsertTransfer(TransferRecord record) {
+    if (record.status == TransferStatus.transferring) {
+      _transferSpeedTrackers.putIfAbsent(record.id, TransferSpeedTracker.new);
+    }
     _transfers.insert(0, record);
     if (_transfers.length > 100) {
-      _transfers.removeRange(100, _transfers.length);
+      final removed = _transfers.removeLast();
+      _transferSpeedTrackers.remove(removed.id);
     }
     notifyListeners();
   }
@@ -2944,11 +2992,44 @@ class AppController extends ChangeNotifier {
     TransferStatus? status,
     String? savedPath,
     String? errorMessage,
+    bool resetSpeedTracker = false,
+    bool recordFinalSpeed = true,
   }) {
     final idx = _transfers.indexWhere((t) => t.id == id);
     if (idx < 0) return;
-    _transfers[idx] = _transfers[idx].copyWith(
+    final current = _transfers[idx];
+    final nextStatus = status ?? current.status;
+    final nextBytes = transferredBytes ?? current.transferredBytes;
+
+    double? nextBps;
+    int? nextDurationMs;
+    if (resetSpeedTracker) {
+      _transferSpeedTrackers[id] = TransferSpeedTracker();
+      nextBps = 0.0;
+    } else if (nextStatus == TransferStatus.transferring) {
+      final tracker =
+          _transferSpeedTrackers.putIfAbsent(id, TransferSpeedTracker.new);
+      nextBps = tracker.recordProgress(nextBytes);
+    } else if (nextStatus == TransferStatus.completed) {
+      final tracker = _transferSpeedTrackers.remove(id);
+      if (recordFinalSpeed && tracker != null && nextBytes > 0) {
+        final done = tracker.finish(nextBytes);
+        nextBps = done.averageBps;
+        nextDurationMs = done.durationMs;
+      } else if (!recordFinalSpeed) {
+        nextBps = 0.0;
+      }
+    } else if (nextStatus == TransferStatus.failed ||
+        nextStatus == TransferStatus.cancelled ||
+        nextStatus == TransferStatus.pending) {
+      _transferSpeedTrackers.remove(id);
+      nextBps = 0.0;
+    }
+
+    _transfers[idx] = current.copyWith(
       transferredBytes: transferredBytes,
+      bytesPerSecond: nextBps,
+      durationMs: nextDurationMs,
       status: status,
       savedPath: savedPath,
       errorMessage: errorMessage,

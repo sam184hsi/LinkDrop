@@ -1208,5 +1208,30 @@ void main() {
       expect(uriSnap.kind, RichClipboardKind.files);
       expect(uriSnap.filePaths, [pdf.path]);
     });
+
+    test('TransferRecord formats transfer speed/ETA and TransferSpeedTracker computes smooth & average bps', () {
+      expect(TransferRecord.formatSpeed(0), '');
+      expect(TransferRecord.formatSpeed(512), '512 B/s');
+      expect(TransferRecord.formatSpeed(256 * 1024), '256.0 KB/s');
+      expect(TransferRecord.formatSpeed(12.5 * 1024 * 1024), '12.5 MB/s');
+      expect(TransferRecord.formatSpeed(1.25 * 1024 * 1024 * 1024), '1.25 GB/s');
+
+      expect(TransferRecord.formatEta(0, 1024), '');
+      expect(TransferRecord.formatEta(500, 1000), '< 1s');
+      expect(TransferRecord.formatEta(10 * 1024 * 1024, 2 * 1024 * 1024), '5s');
+      expect(TransferRecord.formatEta(125 * 1024, 1024), '2m 5s');
+
+      final tracker = TransferSpeedTracker(startedAtMs: 1000);
+      // 1 MB in 500ms => 2 MB/s
+      final s1 = tracker.recordProgress(1024 * 1024, nowMs: 1500);
+      expect(s1, closeTo(2 * 1024 * 1024, 1024));
+      // +2 MB in next 500ms => instant 4 MB/s, EMA 0.65*2 + 0.35*4 = 2.7 MB/s
+      final s2 = tracker.recordProgress(3 * 1024 * 1024, nowMs: 2000);
+      expect(s2, closeTo(2.7 * 1024 * 1024, 2048));
+      // Complete 4 MB total in 2000ms => average 2 MB/s
+      final done = tracker.finish(4 * 1024 * 1024, nowMs: 3000);
+      expect(done.durationMs, 2000);
+      expect(done.averageBps, closeTo(2 * 1024 * 1024, 1024));
+    });
   });
 }

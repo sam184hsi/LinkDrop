@@ -108,6 +108,7 @@ class LinkDropClient {
     try {
       final uri = target.baseUri.resolve('/api/v1/files/upload');
       final req = await client.postUrl(uri);
+      req.bufferOutput = false;
       req.headers.contentType = ContentType.binary;
       req.contentLength = totalBytes;
       if (target.token.isNotEmpty) {
@@ -127,15 +128,17 @@ class LinkDropClient {
       var lastNotifyMs = 0;
       onProgress?.call(0, totalBytes);
 
-      await for (final chunk in file.openRead()) {
-        req.add(chunk);
-        sentBytes += chunk.length;
-        final nowMs = DateTime.now().millisecondsSinceEpoch;
-        if (nowMs - lastNotifyMs >= 100) {
-          lastNotifyMs = nowMs;
-          onProgress?.call(sentBytes, totalBytes);
-        }
-      }
+      await req.addStream(
+        file.openRead().map((chunk) {
+          sentBytes += chunk.length;
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - lastNotifyMs >= 100) {
+            lastNotifyMs = nowMs;
+            onProgress?.call(sentBytes, totalBytes);
+          }
+          return chunk;
+        }),
+      );
       await req.flush();
       final resp = await req.close();
       final body = await resp.transform(utf8.decoder).join();
@@ -482,6 +485,7 @@ class LinkDropClient {
     try {
       final uri = hub.baseUri.resolve('/api/v1/relay/upload');
       final req = await client.postUrl(uri);
+      req.bufferOutput = false;
       req.headers.contentType = ContentType.binary;
       req.contentLength = totalBytes;
       if (hub.token.isNotEmpty) {
@@ -502,15 +506,17 @@ class LinkDropClient {
       var lastNotifyMs = 0;
       onProgress?.call(0, totalBytes);
 
-      await for (final chunk in file.openRead()) {
-        req.add(chunk);
-        sentBytes += chunk.length;
-        final nowMs = DateTime.now().millisecondsSinceEpoch;
-        if (nowMs - lastNotifyMs >= 100) {
-          lastNotifyMs = nowMs;
-          onProgress?.call(sentBytes, totalBytes);
-        }
-      }
+      await req.addStream(
+        file.openRead().map((chunk) {
+          sentBytes += chunk.length;
+          final nowMs = DateTime.now().millisecondsSinceEpoch;
+          if (nowMs - lastNotifyMs >= 100) {
+            lastNotifyMs = nowMs;
+            onProgress?.call(sentBytes, totalBytes);
+          }
+          return chunk;
+        }),
+      );
       await req.flush();
       final resp = await req.close();
       final body = await resp.transform(utf8.decoder).join();

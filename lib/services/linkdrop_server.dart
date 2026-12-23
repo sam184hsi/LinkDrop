@@ -48,6 +48,14 @@ typedef FileCompletedCallback = FutureOr<void> Function({
 });
 
 typedef SenderPermissionLookup = DevicePermissions Function(String senderId);
+typedef OfferDownloadProgressCallback = void Function({
+  required String offerId,
+  required String fileName,
+  required int sentBytes,
+  required int totalBytes,
+  required bool completed,
+});
+
 typedef PeerPermissionLookup = DevicePermissions Function(
   String senderId,
   String remoteHost,
@@ -142,6 +150,7 @@ class LinkDropServer {
     this.onFileProgress,
     this.onFileCompleted,
     this.onFileOfferReceived,
+    this.onOfferDownloadProgress,
     this.onClipboardReceived,
     this.onPeerPaired,
     this.onPeerWsConnectionChanged,
@@ -155,6 +164,7 @@ class LinkDropServer {
   final FileProgressCallback? onFileProgress;
   final FileCompletedCallback? onFileCompleted;
   final FutureOr<void> Function(IncomingFileOffer offer)? onFileOfferReceived;
+  final OfferDownloadProgressCallback? onOfferDownloadProgress;
   final FutureOr<void> Function(ClipboardEntry entry)? onClipboardReceived;
   final FutureOr<void> Function(PeerDevice peer)? onPeerPaired;
   final void Function(String peerId, bool connected)? onPeerWsConnectionChanged;
@@ -716,8 +726,49 @@ class LinkDropServer {
         );
       }
       final length = await file.length();
+      Stream<List<int>> bodyStream = file.openRead();
+      if (onOfferDownloadProgress != null) {
+        var sentBytes = 0;
+        var lastNotifyMs = 0;
+        onOfferDownloadProgress!(
+          offerId: offerId,
+          fileName: entry.fileName,
+          sentBytes: 0,
+          totalBytes: length,
+          completed: false,
+        );
+        bodyStream = bodyStream.transform(
+          StreamTransformer<List<int>, List<int>>.fromHandlers(
+            handleData: (chunk, sink) {
+              sentBytes += chunk.length;
+              final nowMs = DateTime.now().millisecondsSinceEpoch;
+              if (nowMs - lastNotifyMs >= 120) {
+                lastNotifyMs = nowMs;
+                onOfferDownloadProgress!(
+                  offerId: offerId,
+                  fileName: entry.fileName,
+                  sentBytes: sentBytes,
+                  totalBytes: length,
+                  completed: false,
+                );
+              }
+              sink.add(chunk);
+            },
+            handleDone: (sink) {
+              onOfferDownloadProgress!(
+                offerId: offerId,
+                fileName: entry.fileName,
+                sentBytes: sentBytes,
+                totalBytes: length,
+                completed: true,
+              );
+              sink.close();
+            },
+          ),
+        );
+      }
       return Response.ok(
-        file.openRead(),
+        bodyStream,
         headers: {
           'content-type': entry.mimeType,
           'content-length': length.toString(),

@@ -105,7 +105,13 @@ class _SendPageState extends State<SendPage> {
                                     ),
                                     const SizedBox(height: 2),
                                     Text(
-                                      '${d.host}:${d.port}',
+                                      d.isDirectOnline
+                                          ? '${d.host}:${d.port}'
+                                          : (d.isHubReachable
+                                              ? '通过 Hub 中转 · 在线'
+                                              : (d.host.isNotEmpty
+                                                  ? '${d.host}:${d.port}'
+                                                  : 'Hub 设备')),
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
@@ -439,14 +445,24 @@ class _SendPageState extends State<SendPage> {
                                       const SizedBox(width: 6),
                                       Expanded(
                                         child: Text(
-                                          '${target.host}:${target.port}'
-                                          '${target.isOnline && target.latencyMs != null ? ' · ${target.latencyMs}ms' : ''}',
+                                          target.isDirectOnline
+                                              ? '${target.host}:${target.port}'
+                                                  '${target.latencyMs != null ? ' · ${target.latencyMs}ms' : ''}'
+                                              : (target.isHubReachable
+                                                  ? '通过 Hub 中转 · 在线'
+                                                  : (target.host.isNotEmpty
+                                                      ? '${target.host}:${target.port}'
+                                                      : (target.isOnline
+                                                          ? '反向通道 · 在线'
+                                                          : 'Hub 设备 · 离线'))),
                                           maxLines: 1,
                                           overflow: TextOverflow.ellipsis,
                                           style: TextStyle(
                                             fontSize: 12,
                                             fontFamily: 'monospace',
-                                            color: c.textSecondary,
+                                            color: target.isOnline
+                                                ? c.online
+                                                : c.textSecondary,
                                           ),
                                         ),
                                       ),
@@ -965,7 +981,8 @@ class _TransferTile extends StatelessWidget {
                             ),
                             const SizedBox(height: 2),
                             Text(
-                              '${isSend ? "发往" : "来自"} ${record.peerName} · ${TransferRecord.formatBytes(record.totalBytes)}',
+                              '${isSend ? "发往" : "来自"} ${record.peerName} · ${TransferRecord.formatBytes(record.totalBytes)}'
+                              '${record.status == TransferStatus.completed && record.formattedSpeed.isNotEmpty ? ' · 均速 ${record.formattedSpeed}' : ''}',
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(
@@ -1027,12 +1044,15 @@ class _TransferTile extends StatelessWidget {
                       ],
                     ),
                   ] else if (displayPath.isNotEmpty &&
-                      record.status == TransferStatus.completed) ...[
+                      (record.status == TransferStatus.completed ||
+                          record.status == TransferStatus.pending)) ...[
                     const SizedBox(height: 7),
                     Row(
                       children: [
                         Icon(
-                          Icons.folder_outlined,
+                          record.status == TransferStatus.pending
+                              ? Icons.schedule_rounded
+                              : Icons.folder_outlined,
                           size: 13.5,
                           color: c.textTertiary,
                         ),
@@ -1045,7 +1065,11 @@ class _TransferTile extends StatelessWidget {
                             style: TextStyle(
                               fontSize: 11.5,
                               fontFamily:
-                                  isFriendlyLocation ? null : 'monospace',
+                                  (isFriendlyLocation ||
+                                          record.status ==
+                                              TransferStatus.pending)
+                                      ? null
+                                      : 'monospace',
                               color: c.textSecondary,
                             ),
                           ),
@@ -1148,6 +1172,52 @@ class _TransferTile extends StatelessWidget {
                         minHeight: 4,
                         backgroundColor: c.glassSubtleFill,
                       ),
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Text(
+                          record.totalBytes > 0
+                              ? '${TransferRecord.formatBytes(record.transferredBytes)} / ${TransferRecord.formatBytes(record.totalBytes)}'
+                              : TransferRecord.formatBytes(
+                                  record.transferredBytes,
+                                ),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontFamily: 'monospace',
+                            color: c.textSecondary,
+                          ),
+                        ),
+                        const Spacer(),
+                        if (record.formattedSpeed.isNotEmpty) ...[
+                          Text(
+                            record.formattedSpeed,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontFamily: 'monospace',
+                              fontWeight: FontWeight.w600,
+                              color: c.accent,
+                            ),
+                          ),
+                          if (record.formattedEta.isNotEmpty) ...[
+                            Text(
+                              ' · 剩余 ${record.formattedEta}',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontFamily: 'monospace',
+                                color: c.textTertiary,
+                              ),
+                            ),
+                          ],
+                        ] else
+                          Text(
+                            '计算速率...',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: c.textTertiary,
+                            ),
+                          ),
+                      ],
                     ),
                   ],
                 ],
