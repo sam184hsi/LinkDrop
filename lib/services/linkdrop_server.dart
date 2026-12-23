@@ -103,6 +103,7 @@ class LinkDropServer {
     this.onFileOfferReceived,
     this.onClipboardReceived,
     this.onPeerPaired,
+    this.onPeerWsConnectionChanged,
     this.filePersistHook,
   });
 
@@ -114,14 +115,37 @@ class LinkDropServer {
   final FutureOr<void> Function(IncomingFileOffer offer)? onFileOfferReceived;
   final FutureOr<void> Function(ClipboardEntry entry)? onClipboardReceived;
   final FutureOr<void> Function(PeerDevice peer)? onPeerPaired;
+  final void Function(String peerId, bool connected)? onPeerWsConnectionChanged;
   final FilePersistHook? filePersistHook;
 
   HttpServer? _httpServer;
   final Set<WebSocketChannel> _wsClients = {};
+  final Map<String, WebSocketChannel> _peerWsClients = {};
   final Map<String, _OutgoingOfferEntry> _outgoingOffers = {};
 
   bool get isRunning => _httpServer != null;
   int? get boundPort => _httpServer?.port;
+  bool isPeerConnectedViaWs(String peerId) =>
+      peerId.isNotEmpty && _peerWsClients.containsKey(peerId);
+  Set<String> get connectedWsPeerIds => Set.unmodifiable(_peerWsClients.keys);
+
+  /// Sends a JSON event down an active reverse WebSocket tunnel initiated by [peerId].
+  /// Returns true if queued on an active session, false if no WS tunnel exists.
+  bool sendWsEventToPeer(String peerId, Map<String, dynamic> event) {
+    final channel = _peerWsClients[peerId];
+    if (channel == null) return false;
+    try {
+      channel.sink.add(jsonEncode(event));
+      return true;
+    } catch (_) {
+      if (_peerWsClients[peerId] == channel) {
+        _peerWsClients.remove(peerId);
+        onPeerWsConnectionChanged?.call(peerId, false);
+      }
+      _wsClients.remove(channel);
+      return false;
+    }
+  }
 
   /// Registers a local file as a pullable offer (`GET /api/v1/files/offer/<id>`)
   /// so receivers can confirm in the notification bar before downloading bytes.
@@ -223,6 +247,7 @@ class LinkDropServer {
       } catch (_) {}
     }
     _wsClients.clear();
+    _peerWsClients.clear();
     await _httpServer?.close(force: true);
     _httpServer = null;
   }
@@ -614,32 +639,75 @@ class LinkDropServer {
     if (!_isAuthorized(request)) {
       return _jsonResponse(401, {'ok': false, 'error': 'Invalid token'});
     }
+    final peerId = (request.headers['x-linkdrop-sender-id'] ??
+            request.url.queryParameters['deviceId'] ??
+            '')
+        .trim();
+    final cfg = configProvider();
     final handler = webSocketHandler((WebSocketChannel channel, String? _) {
       _wsClients.add(channel);
+      if (peerId.isNotEmpty && peerId != cfg.deviceId) {
+        final prev = _peerWsClients[peerId];
+        _peerWsClients[peerId] = channel;
+        if (prev != null && prev != channel) {
+          _wsClients.remove(prev);
+          try {
+            prev.sink.close();
+          } catch (_) {}
+        }
+        onPeerWsConnectionChanged?.call(peerId, true);
+      }
+      try {
+        channel.sink.add(
+          jsonEncode({
+            'type': 'hello',
+            'deviceId': cfg.deviceId,
+            'deviceName': cfg.deviceName,
+          }),
+        );
+      } catch (_) {}
+
+      void cleanup() {
+        _wsClients.remove(channel);
+        if (peerId.isNotEmpty && _peerWsClients[peerId] == channel) {
+          _peerWsClients.remove(peerId);
+          onPeerWsConnectionChanged?.call(peerId, false);
+        }
+      }
+
       channel.stream.listen(
         (message) async {
           if (message is! String) return;
           try {
             final parsed = jsonDecode(message);
-            if (parsed is Map<String, dynamic> &&
-                parsed['type'] == 'clipboard' &&
+            if (parsed is! Map<String, dynamic>) return;
+            final type = parsed['type'] as String? ?? '';
+            if (type == 'ping') {
+              try {
+                channel.sink.add(
+                  jsonEncode({'type': 'pong', 'deviceId': cfg.deviceId}),
+                );
+              } catch (_) {}
+              return;
+            }
+            if (type == 'clipboard' &&
                 parsed['payload'] is Map<String, dynamic>) {
-              final cfg = configProvider();
+              final currentCfg = configProvider();
               final entry = ClipboardEntry.fromJson(
                 parsed['payload'] as Map<String, dynamic>,
                 isIncoming: true,
               );
               final perms = _resolvePermissions(request, entry.originDeviceId);
-              if (entry.originDeviceId != cfg.deviceId &&
-                  cfg.globalAcceptClipboard &&
+              if (entry.originDeviceId != currentCfg.deviceId &&
+                  currentCfg.globalAcceptClipboard &&
                   perms.receiveClipboard) {
                 await onClipboardReceived?.call(entry);
               }
             }
           } catch (_) {}
         },
-        onDone: () => _wsClients.remove(channel),
-        onError: (_) => _wsClients.remove(channel),
+        onDone: cleanup,
+        onError: (_) => cleanup(),
       );
     });
     return handler(request);

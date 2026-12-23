@@ -12,6 +12,7 @@ import '../services/console_security.dart';
 import '../services/linkdrop_client.dart';
 import '../services/linkdrop_server.dart';
 import '../services/native_bridge.dart';
+import '../services/reverse_ws_manager.dart';
 import '../services/rich_clipboard_service.dart';
 import '../services/storage_service.dart';
 import '../services/tailscale_discovery.dart';
@@ -52,6 +53,7 @@ class AppController extends ChangeNotifier {
 
   LinkDropServer? _server;
   ClipboardSyncService? _clipboardSync;
+  ReverseWsManager? _reverseWs;
   StreamSubscription<IncomingSharePayload>? _shareSub;
   StreamSubscription<({String text, String sha256, int timestampMs})>?
       _quickClipSub;
@@ -110,6 +112,12 @@ class AppController extends ChangeNotifier {
   bool get _useDesktopRichClipboard =>
       (Platform.isLinux || Platform.isWindows || Platform.isMacOS) &&
       _richClipboard.isSupported;
+
+  bool get _shouldMaintainReverseWs => Platform.isAndroid || Platform.isIOS;
+
+  bool isPeerConnectedViaReverseWs(String peerId) =>
+      (_server?.isPeerConnectedViaWs(peerId) ?? false) ||
+      (_reverseWs?.isConnected(peerId) ?? false);
 
   String get richClipboardBackend => _richClipboard.backendName;
 
@@ -211,10 +219,23 @@ class AppController extends ChangeNotifier {
       onFileOfferReceived: _handleIncomingFileOffer,
       onClipboardReceived: _handleIncomingClipboard,
       onPeerPaired: _handleIncomingPair,
+      onPeerWsConnectionChanged: _handlePeerWsConnectionChanged,
       filePersistHook: Platform.isAndroid ? _androidSafPersistHook : null,
     );
 
     await restartServer();
+    if (_shouldMaintainReverseWs) {
+      _reverseWs = ReverseWsManager(
+        selfIdProvider: () => settings.deviceId,
+        selfNameProvider: () => settings.deviceName,
+        selfPlatformProvider: StorageService.currentPlatform,
+        onClipboard: _handleReverseWsClipboard,
+        onFileOffer: _handleReverseWsFileOffer,
+        onImagePush: _handleReverseWsImagePush,
+        onConnectionChanged: _handlePeerWsConnectionChanged,
+      );
+      _syncReverseWsPeers();
+    }
     if (Platform.isAndroid && settings.keepAliveInBackground) {
       unawaited(
         _nativeBridge.startKeepAlive(
@@ -443,15 +464,83 @@ class AppController extends ChangeNotifier {
               lastSeenMs: DateTime.now().millisecondsSinceEpoch,
             );
           }
+          if (isPeerConnectedViaReverseWs(d.id)) {
+            return d.copyWith(
+              isOnline: true,
+              lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+            );
+          }
           return d.copyWith(isOnline: false, clearLatency: true);
         }),
       );
       _devices = _sortDevices(updated);
       await _storage.saveDevices(_devices);
+      _syncReverseWsPeers();
     } finally {
       _probing = false;
       notifyListeners();
     }
+  }
+
+  void _syncReverseWsPeers() {
+    if (!_shouldMaintainReverseWs || _reverseWs == null) return;
+    final targets = _devices
+        .where(
+          (d) =>
+              d.host.isNotEmpty &&
+              (d.permissions.receiveClipboard || d.permissions.allowReceiveFiles),
+        )
+        .toList();
+    _reverseWs!.syncPeers(targets);
+  }
+
+  void _handlePeerWsConnectionChanged(String peerId, bool connected) {
+    final idx = _devices.indexWhere((d) => d.id == peerId);
+    if (idx < 0) return;
+    final current = _devices[idx];
+    final nextOnline = connected || current.isOnline;
+    if (connected) {
+      final updated = [..._devices];
+      updated[idx] = current.copyWith(
+        isOnline: true,
+        lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      _devices = _sortDevices(updated);
+      notifyListeners();
+    } else if (nextOnline) {
+      unawaited(refreshAllDevices());
+    }
+  }
+
+  Future<void> _handleReverseWsClipboard(
+    PeerDevice peer,
+    ClipboardEntry entry,
+  ) async {
+    if (entry.originDeviceId == settings.deviceId) return;
+    final perms = _lookupPermissions(entry.originDeviceId);
+    if (!settings.globalAcceptClipboard || !perms.receiveClipboard) return;
+    await _handleIncomingClipboard(entry);
+  }
+
+  Future<void> _handleReverseWsFileOffer(
+    PeerDevice peer,
+    IncomingFileOffer offer,
+  ) async {
+    if (offer.senderId == settings.deviceId) return;
+    final perms = _lookupPermissions(offer.senderId);
+    if (!settings.globalAcceptFiles || !perms.allowReceiveFiles) return;
+    await _handleIncomingFileOffer(offer);
+  }
+
+  Future<void> _handleReverseWsImagePush(
+    PeerDevice peer,
+    IncomingFileOffer offer,
+  ) async {
+    if (offer.senderId == settings.deviceId) return;
+    if (settings.isImageReceiveMuted) return;
+    final perms = _lookupPermissions(offer.senderId);
+    if (!settings.globalAcceptFiles || !perms.allowReceiveFiles) return;
+    await _downloadAndCompleteOffer(offer);
   }
 
   List<PeerDevice> _sortDevices(List<PeerDevice> list) {
@@ -497,6 +586,7 @@ class AppController extends ChangeNotifier {
         );
       }
     }
+    _reverseWs?.reconnectNow();
     unawaited(refreshAllDevices());
   }
 
@@ -527,6 +617,7 @@ class AppController extends ChangeNotifier {
     _devices = _sortDevices(next);
     await _storage.saveDevices(_devices);
     unawaited(_syncNativeQuickPush());
+    _syncReverseWsPeers();
     notifyListeners();
     if (notifyRemote) {
       unawaited(pairBackToDevice(normalized));
@@ -563,6 +654,7 @@ class AppController extends ChangeNotifier {
     _devices = _devices.where((d) => d.id != id).toList();
     await _storage.saveDevices(_devices);
     unawaited(_syncNativeQuickPush());
+    _syncReverseWsPeers();
     notifyListeners();
   }
 
@@ -575,6 +667,7 @@ class AppController extends ChangeNotifier {
         .toList();
     await _storage.saveDevices(_devices);
     unawaited(_syncNativeQuickPush());
+    _syncReverseWsPeers();
     notifyListeners();
   }
 
@@ -665,11 +758,13 @@ class AppController extends ChangeNotifier {
       ),
     );
 
-    // When sending from desktop to a mobile device, send a lightweight offer first so
-    // the phone can confirm in the notification bar before downloading bytes.
-    if (target.platform == DevicePlatform.android &&
+    // When sending from desktop to a mobile device (or any peer connected via
+    // reverse WebSocket), send a lightweight offer first so the peer can confirm
+    // before streaming bytes over an outbound pull.
+    final wsConnected = _server?.isPeerConnectedViaWs(target.id) ?? false;
+    if ((target.platform == DevicePlatform.android || wsConnected) &&
         _server != null &&
-        preferredLocalIp != '127.0.0.1') {
+        (wsConnected || preferredLocalIp != '127.0.0.1')) {
       final offerId = _server!.registerOutgoingOffer(
         filePath: filePath,
         fileName: fileName,
@@ -688,6 +783,24 @@ class AppController extends ChangeNotifier {
         clipKind: 'file',
         timestampMs: DateTime.now().millisecondsSinceEpoch,
       );
+      if (wsConnected &&
+          _server!.sendWsEventToPeer(target.id, {
+            'type': 'file_offer',
+            'payload': offer.toJson(),
+          })) {
+        _updateTransfer(
+          transferId,
+          transferredBytes: totalBytes,
+          status: TransferStatus.completed,
+          savedPath: '已通过反向通道通知 ${target.name}，等待确认接收',
+        );
+        return FileUploadResult(
+          ok: true,
+          fileName: fileName,
+          savedPath: '已发送接收询问',
+          bytesSent: 0,
+        );
+      }
       final offerRes = await _client.sendFileOffer(target: target, offer: offer);
       if (offerRes.ok) {
         _updateTransfer(
@@ -794,6 +907,14 @@ class AppController extends ChangeNotifier {
       text: text,
       isIncoming: false,
     );
+    if (_server?.sendWsEventToPeer(target.id, {
+          'type': 'clipboard',
+          'payload': entry.toJson(),
+        }) ==
+        true) {
+      _addClipboardHistory(entry);
+      return (ok: true, error: null);
+    }
     final res = await _client.sendClipboard(target: target, entry: entry);
     if (res.ok) {
       _addClipboardHistory(entry);
@@ -1011,7 +1132,10 @@ class AppController extends ChangeNotifier {
       unawaited(_nativeBridge.cancelNotificationNative(notifId));
     }
     notifyListeners();
+    await _downloadAndCompleteOffer(offer);
+  }
 
+  Future<void> _downloadAndCompleteOffer(IncomingFileOffer offer) async {
     final transferId =
         'rx-offer-${DateTime.now().microsecondsSinceEpoch}-${offer.fileName.hashCode.abs()}';
     _upsertTransfer(
@@ -1273,8 +1397,39 @@ class AppController extends ChangeNotifier {
       var okCount = 0;
       var failCount = 0;
       String? lastError;
+      final previewFile = File(previewPath);
+      final previewSize =
+          await previewFile.exists() ? await previewFile.length() : 0;
+      String? wsImageOfferId;
       await Future.wait(
         imageTargets.map((target) async {
+          if (_server != null && _server!.isPeerConnectedViaWs(target.id)) {
+            wsImageOfferId ??= _server!.registerOutgoingOffer(
+              filePath: previewPath,
+              fileName: fileName,
+              mimeType: snap.imageMimeType,
+            );
+            final offer = IncomingFileOffer(
+              offerId: wsImageOfferId!,
+              senderId: settings.deviceId,
+              senderName: settings.deviceName,
+              senderHost: preferredLocalIp,
+              senderPort: boundPort ?? settings.port,
+              senderToken: settings.token,
+              fileName: fileName,
+              fileSize: previewSize,
+              mimeType: snap.imageMimeType,
+              clipKind: 'clipboard_image',
+              timestampMs: ts,
+            );
+            if (_server!.sendWsEventToPeer(target.id, {
+              'type': 'image_push',
+              'payload': offer.toJson(),
+            })) {
+              okCount++;
+              return;
+            }
+          }
           final res = await _client.sendFile(
             target: target,
             senderId: settings.deviceId,
@@ -1365,7 +1520,10 @@ class AppController extends ChangeNotifier {
         var sentAny = false;
         await Future.wait(
           fileTargets.map((target) async {
-            if (offerId != null && preferredLocalIp != '127.0.0.1') {
+            final wsConnected =
+                _server?.isPeerConnectedViaWs(target.id) ?? false;
+            if (offerId != null &&
+                (wsConnected || preferredLocalIp != '127.0.0.1')) {
               final offer = IncomingFileOffer(
                 offerId: offerId,
                 senderId: settings.deviceId,
@@ -1379,6 +1537,15 @@ class AppController extends ChangeNotifier {
                 clipKind: 'clipboard_file',
                 timestampMs: DateTime.now().millisecondsSinceEpoch,
               );
+              if (wsConnected &&
+                  _server!.sendWsEventToPeer(target.id, {
+                    'type': 'file_offer',
+                    'payload': offer.toJson(),
+                  })) {
+                okCount++;
+                sentAny = true;
+                return;
+              }
               final offerRes =
                   await _client.sendFileOffer(target: target, offer: offer);
               if (offerRes.ok) {
@@ -1603,6 +1770,14 @@ class AppController extends ChangeNotifier {
     String? lastError;
     await Future.wait(
       targets.map((target) async {
+        if (_server?.sendWsEventToPeer(target.id, {
+              'type': 'clipboard',
+              'payload': entry.toJson(),
+            }) ==
+            true) {
+          okCount++;
+          return;
+        }
         final res = await _client.sendClipboard(target: target, entry: entry);
         if (res.ok) {
           okCount++;
@@ -1922,6 +2097,7 @@ class AppController extends ChangeNotifier {
     _tempImageKeptSub?.cancel();
     _imageMuteSub?.cancel();
     _fileOfferDecisionSub?.cancel();
+    _reverseWs?.dispose();
     _clipboardSync?.dispose();
     unawaited(_richClipboard.dispose());
     _nativeBridge.dispose();

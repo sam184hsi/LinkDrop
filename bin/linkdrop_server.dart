@@ -341,6 +341,13 @@ Future<void> main(List<String> args) async {
     String? lastErr;
     await Future.wait(
       targets.map((target) async {
+        if (server.sendWsEventToPeer(target.id, {
+          'type': 'clipboard',
+          'payload': entry.toJson(),
+        })) {
+          ok++;
+          return;
+        }
         final res = await client.sendClipboard(target: target, entry: entry);
         if (res.ok) {
           ok++;
@@ -400,8 +407,39 @@ Future<void> main(List<String> args) async {
 
     var ok = 0;
     String? lastErr;
+    final previewFile = File(previewPath);
+    final previewSize =
+        await previewFile.exists() ? await previewFile.length() : 0;
+    String? wsImageOfferId;
     await Future.wait(
       targets.map((target) async {
+        if (server.isPeerConnectedViaWs(target.id)) {
+          wsImageOfferId ??= server.registerOutgoingOffer(
+            filePath: previewPath,
+            fileName: fileName,
+            mimeType: snap.imageMimeType,
+          );
+          final offer = IncomingFileOffer(
+            offerId: wsImageOfferId!,
+            senderId: deviceId,
+            senderName: name,
+            senderHost: preferredIp,
+            senderPort: boundPort,
+            senderToken: token,
+            fileName: fileName,
+            fileSize: previewSize,
+            mimeType: snap.imageMimeType,
+            clipKind: 'clipboard_image',
+            timestampMs: ts,
+          );
+          if (server.sendWsEventToPeer(target.id, {
+            'type': 'image_push',
+            'payload': offer.toJson(),
+          })) {
+            ok++;
+            return;
+          }
+        }
         final res = await client.sendFile(
           target: target,
           senderId: deviceId,
@@ -508,7 +546,8 @@ Future<void> main(List<String> args) async {
       var sentTo = 0;
       await Future.wait(
         fileTargets.map((target) async {
-          if (preferredIp != '127.0.0.1') {
+          final wsConnected = server.isPeerConnectedViaWs(target.id);
+          if (wsConnected || preferredIp != '127.0.0.1') {
             final offer = IncomingFileOffer(
               offerId: offerId,
               senderId: deviceId,
@@ -522,6 +561,14 @@ Future<void> main(List<String> args) async {
               clipKind: 'clipboard_file',
               timestampMs: DateTime.now().millisecondsSinceEpoch,
             );
+            if (wsConnected &&
+                server.sendWsEventToPeer(target.id, {
+                  'type': 'file_offer',
+                  'payload': offer.toJson(),
+                })) {
+              sentTo++;
+              return;
+            }
             final offerRes =
                 await client.sendFileOffer(target: target, offer: offer);
             if (offerRes.ok) {

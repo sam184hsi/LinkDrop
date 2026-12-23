@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
@@ -10,6 +11,7 @@ import 'package:linkdrop/services/clipboard_sync_service.dart';
 import 'package:linkdrop/services/console_security.dart';
 import 'package:linkdrop/services/linkdrop_client.dart';
 import 'package:linkdrop/services/linkdrop_server.dart';
+import 'package:linkdrop/services/reverse_ws_manager.dart';
 import 'package:linkdrop/services/rich_clipboard_service.dart';
 import 'package:linkdrop/services/tailscale_discovery.dart';
 import 'package:path/path.dart' as p;
@@ -671,6 +673,156 @@ void main() {
       );
       expect(res.ok, isFalse);
       expect(res.error, contains('disabled'));
+    });
+
+    test('ReverseWsManager enables PC -> Phone clipboard, file offer, and image pull over outbound WS', () async {
+      final dir = await Directory.systemTemp.createTemp('linkdrop_rws_test_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      final shotFile = File(p.join(dir.path, 'shot.png'));
+      final shotBytes = <int>[137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4];
+      await shotFile.writeAsBytes(shotBytes);
+
+      final connectedCompleter = Completer<void>();
+      final pcServer = LinkDropServer(
+        configProvider: () => LinkDropServerConfig(
+          deviceId: 'pc-host',
+          deviceName: 'Linux PC',
+          platform: DevicePlatform.linux,
+          token: 'rws-secret-token-2026',
+          saveDirectory: dir.path,
+          port: 0,
+        ),
+        permissionLookup: (_) => const DevicePermissions(),
+        onPeerWsConnectionChanged: (peerId, connected) {
+          if (peerId == 'phone-behind-clash' &&
+              connected &&
+              !connectedCompleter.isCompleted) {
+            connectedCompleter.complete();
+          }
+        },
+      );
+      final port = await pcServer.start(bindAddress: '127.0.0.1', port: 0);
+      addTearDown(pcServer.stop);
+
+      final gotClip = Completer<ClipboardEntry>();
+      final gotOffer = Completer<IncomingFileOffer>();
+      final gotImage = Completer<IncomingFileOffer>();
+
+      final phoneWs = ReverseWsManager(
+        selfIdProvider: () => 'phone-behind-clash',
+        selfNameProvider: () => 'Xiaomi 14',
+        selfPlatformProvider: () => DevicePlatform.android,
+        onClipboard: (_, entry) async {
+          if (!gotClip.isCompleted) gotClip.complete(entry);
+        },
+        onFileOffer: (_, offer) async {
+          if (!gotOffer.isCompleted) gotOffer.complete(offer);
+        },
+        onImagePush: (_, offer) async {
+          if (!gotImage.isCompleted) gotImage.complete(offer);
+        },
+      );
+      addTearDown(phoneWs.dispose);
+
+      phoneWs.syncPeers([
+        PeerDevice(
+          id: 'pc-host',
+          name: 'Linux PC',
+          host: '127.0.0.1',
+          port: port,
+          token: 'rws-secret-token-2026',
+          platform: DevicePlatform.linux,
+        ),
+      ]);
+
+      await connectedCompleter.future.timeout(const Duration(seconds: 5));
+      expect(pcServer.isPeerConnectedViaWs('phone-behind-clash'), isTrue);
+
+      // 1. Reverse clipboard push
+      final clip = ClipboardEntry.create(
+        originDeviceId: 'pc-host',
+        originDeviceName: 'Linux PC',
+        text: 'hello over reverse ws',
+        isIncoming: false,
+      );
+      expect(
+        pcServer.sendWsEventToPeer('phone-behind-clash', {
+          'type': 'clipboard',
+          'payload': clip.toJson(),
+        }),
+        isTrue,
+      );
+      final rxClip = await gotClip.future.timeout(const Duration(seconds: 5));
+      expect(rxClip.text, 'hello over reverse ws');
+
+      // 2. Reverse file offer push
+      final fileOfferId = pcServer.registerOutgoingOffer(
+        filePath: shotFile.path,
+        fileName: 'report.pdf',
+        mimeType: 'application/pdf',
+      );
+      final fileOffer = IncomingFileOffer(
+        offerId: fileOfferId,
+        senderId: 'pc-host',
+        senderName: 'Linux PC',
+        senderHost: '10.99.99.99', // Intentionally wrong IP to prove client overrides with WS peer.host!
+        senderPort: 9999,
+        senderToken: '',
+        fileName: 'report.pdf',
+        fileSize: shotBytes.length,
+        mimeType: 'application/pdf',
+        clipKind: 'clipboard_file',
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      expect(
+        pcServer.sendWsEventToPeer('phone-behind-clash', {
+          'type': 'file_offer',
+          'payload': fileOffer.toJson(),
+        }),
+        isTrue,
+      );
+      final rxOffer = await gotOffer.future.timeout(const Duration(seconds: 5));
+      expect(rxOffer.fileName, 'report.pdf');
+      expect(rxOffer.senderHost, '127.0.0.1');
+      expect(rxOffer.senderPort, port);
+
+      // 3. Reverse image push + outbound pull download
+      final imgOfferId = pcServer.registerOutgoingOffer(
+        filePath: shotFile.path,
+        fileName: 'shot.png',
+        mimeType: 'image/png',
+      );
+      final imgOffer = IncomingFileOffer(
+        offerId: imgOfferId,
+        senderId: 'pc-host',
+        senderName: 'Linux PC',
+        senderHost: '127.0.0.1',
+        senderPort: port,
+        senderToken: 'rws-secret-token-2026',
+        fileName: 'shot.png',
+        fileSize: shotBytes.length,
+        mimeType: 'image/png',
+        clipKind: 'clipboard_image',
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      expect(
+        pcServer.sendWsEventToPeer('phone-behind-clash', {
+          'type': 'image_push',
+          'payload': imgOffer.toJson(),
+        }),
+        isTrue,
+      );
+      final rxImg = await gotImage.future.timeout(const Duration(seconds: 5));
+      final dest = p.join(dir.path, 'pulled_shot.png');
+      final dl = await LinkDropClient().downloadFileOffer(
+        offer: rxImg,
+        destPath: dest,
+      );
+      expect(dl.ok, isTrue, reason: dl.error);
+      expect(await File(dest).readAsBytes(), shotBytes);
     });
   });
 }
