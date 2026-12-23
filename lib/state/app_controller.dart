@@ -66,13 +66,81 @@ class AppController extends ChangeNotifier {
   Timer? _desktopClipTimer;
   Timer? _muteTickTimer;
   bool _desktopClipPolling = false;
+  bool _desktopClipStarting = false;
+  bool _desktopClipSeeded = false;
   bool _writingDesktopClip = false;
   int _desktopClipEpoch = 0;
   String? _lastDesktopClipSig;
   final Set<String> _appliedRichSignatures = {};
+  final Map<String, int> _recentAutoSentSignatures = {};
+  final Set<String> _handledOfferIds = {};
+  final Map<String, int> _recentReceivedImageFingerprints = {};
+  final Map<String, int> _recentReceivedImageHashes = {};
   final Map<String, ({String id, String name})> _receivedOrigins = {};
   final Set<int> _receivedFileSizes = {};
   int _trackedTempImageCount = 0;
+
+  static const int _imageAutoDedupWindowMs = 5 * 60 * 1000;
+  static const int _fileAutoDedupWindowMs = 10 * 1000;
+  static const int _imageRxFingerprintWindowMs = 8 * 1000;
+  static const int _imageRxHashWindowMs = 60 * 1000;
+
+  bool _isDuplicateAutoSend(RichClipboardSnapshot snap, {int? nowMs}) {
+    if (snap.signature.isEmpty) return false;
+    final windowMs = switch (snap.kind) {
+      RichClipboardKind.image => _imageAutoDedupWindowMs,
+      RichClipboardKind.files => _fileAutoDedupWindowMs,
+      _ => 0,
+    };
+    if (windowMs <= 0) return false;
+    final prev = _recentAutoSentSignatures[snap.signature];
+    if (prev == null) return false;
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    return (now - prev) < windowMs;
+  }
+
+  void _recordAutoSentSignature(String signature, {int? nowMs}) {
+    if (signature.isEmpty) return;
+    final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
+    _recentAutoSentSignatures.remove(signature);
+    _recentAutoSentSignatures[signature] = now;
+    while (_recentAutoSentSignatures.length > 64) {
+      _recentAutoSentSignatures.remove(_recentAutoSentSignatures.keys.first);
+    }
+  }
+
+  /// Exposed for unit tests to verify auto-sync duplicate suppression.
+  bool checkAndRecordAutoSendForTest(
+    RichClipboardSnapshot snap, {
+    int? nowMs,
+  }) {
+    if (_isDuplicateAutoSend(snap, nowMs: nowMs)) return false;
+    _recordAutoSentSignature(snap.signature, nowMs: nowMs);
+    return true;
+  }
+
+  void _recordBoundedSet(Set<String> set, String value, {int max = 128}) {
+    if (value.isEmpty) return;
+    set.remove(value);
+    set.add(value);
+    while (set.length > max) {
+      set.remove(set.first);
+    }
+  }
+
+  void _recordBoundedTimestamp(
+    Map<String, int> map,
+    String key,
+    int nowMs, {
+    int max = 64,
+  }) {
+    if (key.isEmpty) return;
+    map.remove(key);
+    map[key] = nowMs;
+    while (map.length > max) {
+      map.remove(map.keys.first);
+    }
+  }
 
   void _recordReceivedOrigin(
     String? key, {
@@ -249,7 +317,7 @@ class AppController extends ChangeNotifier {
     );
     if (settings.autoMonitorClipboard) {
       if (_useDesktopRichClipboard) {
-        unawaited(_startDesktopClipboardMonitor());
+        await _startDesktopClipboardMonitor();
       } else {
         _clipboardSync!.start();
       }
@@ -550,6 +618,18 @@ class AppController extends ChangeNotifier {
     if (settings.isImageReceiveMuted) return;
     final perms = _lookupPermissions(offer.senderId);
     if (!settings.globalAcceptFiles || !perms.allowReceiveFiles) return;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    if (_handledOfferIds.contains(offer.offerId)) return;
+    final fp = offer.fileSize > 0 ? '${offer.senderId}:${offer.fileSize}' : '';
+    if (fp.isNotEmpty) {
+      final prev = _recentReceivedImageFingerprints[fp];
+      if (prev != null && (nowMs - prev) < _imageRxFingerprintWindowMs) {
+        _recordBoundedSet(_handledOfferIds, offer.offerId);
+        return;
+      }
+      _recordBoundedTimestamp(_recentReceivedImageFingerprints, fp, nowMs);
+    }
+    _recordBoundedSet(_handledOfferIds, offer.offerId);
     await _downloadAndCompleteOffer(offer);
   }
 
@@ -939,6 +1019,7 @@ class AppController extends ChangeNotifier {
         return const ClipboardPushReport(clipboardEmpty: true);
       }
       _lastDesktopClipSig = snap.pollKey;
+      _recordAutoSentSignature(snap.signature);
       return _broadcastRichSnapshot(snap);
     }
     final text = await _clipboardSync?.readCurrentText();
@@ -1328,6 +1409,23 @@ class AppController extends ChangeNotifier {
       return;
     }
 
+    // Deduplicate identical auto-pushed clipboard screenshots by content hash
+    // so a double-sent screenshot never creates duplicate Gallery items or transfers.
+    final rxHash = dl.sha256Hex ?? '';
+    if (offer.clipKind == 'clipboard_image' && rxHash.isNotEmpty) {
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      final prev = _recentReceivedImageHashes[rxHash];
+      if (prev != null && (nowMs - prev) < _imageRxHashWindowMs) {
+        try {
+          await stagedFile.delete();
+        } catch (_) {}
+        _transfers.removeWhere((t) => t.id == transferId);
+        notifyListeners();
+        return;
+      }
+      _recordBoundedTimestamp(_recentReceivedImageHashes, rxHash, nowMs);
+    }
+
     var finalPath = stagedFile.path;
     String? localCachePath;
     final isImg = offer.mimeType.toLowerCase().startsWith('image/');
@@ -1422,27 +1520,41 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _startDesktopClipboardMonitor() async {
-    if (_desktopClipTimer != null) return;
-    // Seed current key so startup doesn't re-broadcast stale clipboard content.
+    if (_desktopClipTimer != null || _desktopClipStarting) return;
+    _desktopClipStarting = true;
     try {
-      final snap = await _richClipboard.readSnapshot();
-      if (snap.signature.isNotEmpty) {
-        _lastDesktopClipSig = snap.pollKey;
-      }
-    } catch (_) {}
-    _desktopClipTimer = Timer.periodic(
-      const Duration(milliseconds: 1400),
-      (_) => unawaited(_pollDesktopClipboard()),
-    );
+      // Seed current key so startup doesn't re-broadcast stale clipboard content.
+      try {
+        final snap = await _richClipboard.readSnapshot();
+        if (snap.signature.isNotEmpty) {
+          _lastDesktopClipSig = snap.pollKey;
+          if (snap.kind == RichClipboardKind.image ||
+              snap.kind == RichClipboardKind.files) {
+            _recordAutoSentSignature(snap.signature);
+          }
+        }
+      } catch (_) {}
+      _desktopClipSeeded = true;
+      _desktopClipTimer = Timer.periodic(
+        const Duration(milliseconds: 1400),
+        (_) => unawaited(_pollDesktopClipboard()),
+      );
+    } finally {
+      _desktopClipStarting = false;
+    }
   }
 
   void _stopDesktopClipboardMonitor() {
     _desktopClipTimer?.cancel();
     _desktopClipTimer = null;
+    _desktopClipSeeded = false;
   }
 
   Future<void> _pollDesktopClipboard() async {
-    if (_desktopClipPolling || _writingDesktopClip || !settings.autoMonitorClipboard) {
+    if (!_desktopClipSeeded ||
+        _desktopClipPolling ||
+        _writingDesktopClip ||
+        !settings.autoMonitorClipboard) {
       return;
     }
     if (_devices.where((d) => d.permissions.sendClipboard).isEmpty) return;
@@ -1459,6 +1571,11 @@ class AppController extends ChangeNotifier {
       if (snap.pollKey == _lastDesktopClipSig) return;
       _lastDesktopClipSig = snap.pollKey;
       if (_appliedRichSignatures.remove(snap.signature)) return;
+      if (_isDuplicateAutoSend(snap)) return;
+      if (snap.kind == RichClipboardKind.image ||
+          snap.kind == RichClipboardKind.files) {
+        _recordAutoSentSignature(snap.signature);
+      }
       final report = await _broadcastRichSnapshot(snap, isAutoSync: true);
       if (report.failCount > 0 && report.lastError != null) {
         final raw = report.lastError!;
@@ -1752,6 +1869,7 @@ class AppController extends ChangeNotifier {
   Future<bool> _applyDesktopTextClipboard(String text, String sha256Hex) async {
     _writingDesktopClip = true;
     _desktopClipEpoch++;
+    final prevSig = _lastDesktopClipSig;
     try {
       _lastDesktopClipSig = sha256Hex;
       _appliedRichSignatures.add(sha256Hex);
@@ -1762,6 +1880,8 @@ class AppController extends ChangeNotifier {
           _lastDesktopClipSig = post.pollKey;
           _appliedRichSignatures.add(post.signature);
         }
+      } else {
+        _lastDesktopClipSig = prevSig;
       }
       return ok;
     } finally {
@@ -1777,6 +1897,7 @@ class AppController extends ChangeNotifier {
   }) async {
     _writingDesktopClip = true;
     _desktopClipEpoch++;
+    final prevSig = _lastDesktopClipSig;
     try {
       final effectiveSha = (sha256Hex != null && sha256Hex.isNotEmpty)
           ? sha256Hex
@@ -1799,6 +1920,8 @@ class AppController extends ChangeNotifier {
             );
           }
         }
+      } else {
+        _lastDesktopClipSig = prevSig;
       }
       return ok;
     } finally {
@@ -1813,6 +1936,7 @@ class AppController extends ChangeNotifier {
   }) async {
     _writingDesktopClip = true;
     _desktopClipEpoch++;
+    final prevSig = _lastDesktopClipSig;
     try {
       if (origin != null) {
         for (final fp in paths) {
@@ -1833,6 +1957,8 @@ class AppController extends ChangeNotifier {
           _lastDesktopClipSig = post.pollKey;
           _appliedRichSignatures.add(post.signature);
         }
+      } else {
+        _lastDesktopClipSig = prevSig;
       }
       return ok;
     } finally {
@@ -2052,6 +2178,9 @@ class AppController extends ChangeNotifier {
     _recordReceivedFileSize(bytesReceived);
 
     if (clipKind == 'clipboard_image' || (isImageMime && allowClipReceive)) {
+      if (sha256Hex.isNotEmpty) {
+        _recordBoundedTimestamp(_recentReceivedImageHashes, sha256Hex, nowMs);
+      }
       final preview = localCachePath ?? savedPath;
       final effectiveMime = isImageMime ? mimeType : 'image/png';
       String? mediaUri =
@@ -2059,19 +2188,15 @@ class AppController extends ChangeNotifier {
 
       if (allowClipReceive) {
         if (Platform.isAndroid && localCachePath != null) {
-          if (mediaUri != null) {
-            unawaited(
-              _nativeBridge.setClipboardImageNative(
-                localCachePath,
-                existingUri: mediaUri,
-              ),
-            );
-          } else {
+          // On Android, images go directly to Gallery + floating Share/Save/Delete banner.
+          // Do NOT write ClipData.newUri into Android's clipboard (unsupported by most Android
+          // apps like WeChat, triggers OEM UniClip noise, and can coerce back as content:// text).
+          if (mediaUri == null) {
             final res = await _nativeBridge.saveImageToGalleryAndClipboardNative(
               sourcePath: localCachePath,
               fileName: fileName,
               mimeType: effectiveMime,
-              writeClipboard: true,
+              writeClipboard: false,
             );
             mediaUri = res.mediaUri;
           }

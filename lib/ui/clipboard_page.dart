@@ -799,13 +799,6 @@ class _ClipboardPageState extends State<ClipboardPage> {
               runSpacing: 6,
               children: [
                 if (hasImageFile) ...[
-                  _CardActionChip(
-                    icon: Icons.copy_rounded,
-                    label: '复制',
-                    emphasized: !Platform.isAndroid,
-                    onTap: () =>
-                        _copyHistoryItem(context, item, imgPath, hasImageFile),
-                  ),
                   if (Platform.isAndroid)
                     _CardActionChip(
                       icon: Icons.shortcut_rounded,
@@ -825,6 +818,7 @@ class _ClipboardPageState extends State<ClipboardPage> {
                     _CardActionChip(
                       icon: Icons.open_in_new_rounded,
                       label: '打开',
+                      emphasized: !Platform.isAndroid,
                       onTap: () => _openHistoryFile(
                         context,
                         item,
@@ -1183,31 +1177,32 @@ class _ClipboardPageState extends State<ClipboardPage> {
                       await _openHistoryFile(context, item, fallbackPath: path);
                     },
                   ),
-                  IconButton(
-                    icon: Icon(Icons.copy_rounded, size: 19, color: c.textSecondary),
-                    tooltip: '复制图片',
-                    onPressed: () async {
-                      final ok = await widget.controller.copyImageToClipboard(
-                        path,
-                        existingUri: item.savedPath,
-                        sha256Hex: item.sha256Hex,
-                        originDeviceId:
-                            item.isIncoming ? item.originDeviceId : null,
-                        originDeviceName:
-                            item.isIncoming ? item.originDeviceName : null,
-                      );
-                      if (ctx.mounted) Navigator.pop(ctx);
-                      if (context.mounted) {
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              ok ? '已写入系统图片剪贴板' : '复制失败',
-                            ),
-                          ),
+                  if (!Platform.isAndroid)
+                    IconButton(
+                      icon: Icon(Icons.copy_rounded, size: 19, color: c.textSecondary),
+                      tooltip: '复制图片',
+                      onPressed: () async {
+                        final ok = await widget.controller.copyImageToClipboard(
+                          path,
+                          existingUri: item.savedPath,
+                          sha256Hex: item.sha256Hex,
+                          originDeviceId:
+                              item.isIncoming ? item.originDeviceId : null,
+                          originDeviceName:
+                              item.isIncoming ? item.originDeviceName : null,
                         );
-                      }
-                    },
-                  ),
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        if (context.mounted) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            SnackBar(
+                              content: Text(
+                                ok ? '已写入系统图片剪贴板' : '复制失败',
+                              ),
+                            ),
+                          );
+                        }
+                      },
+                    ),
                   IconButton(
                     icon: Icon(Icons.delete_outline_rounded, size: 20, color: c.danger),
                     tooltip: '删除截图',

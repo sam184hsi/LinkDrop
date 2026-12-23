@@ -514,6 +514,11 @@ void main() {
       svc.setBackgroundPaused(false);
       await svc.pollNow();
       expect(emitted, ['genuine new local copy', 'copied in another app']);
+
+      // 5. Device-local Android content:// URIs (e.g. MediaStore image clips) must never broadcast.
+      mockClipboardText = 'content://media/external/images/media/1000052558';
+      await svc.pollNow();
+      expect(emitted, ['genuine new local copy', 'copied in another app']);
     });
 
     test('RichClipboardService.computeFileSha256 matches file digest',
@@ -873,6 +878,27 @@ void main() {
         ctrl.formatDisplayPath('/home/ros/Downloads/LinkDrop/a.zip'),
         '/home/ros/Downloads/LinkDrop/a.zip',
       );
+    });
+
+    test('duplicate auto-send suppression blocks identical screenshot re-broadcasts', () {
+      final ctrl = AppController();
+      const shotA = RichClipboardSnapshot(
+        kind: RichClipboardKind.image,
+        signature: 'sha-shot-a',
+        imagePath: '/tmp/a.png',
+      );
+      const shotB = RichClipboardSnapshot(
+        kind: RichClipboardKind.image,
+        signature: 'sha-shot-b',
+        imagePath: '/tmp/b.png',
+      );
+      expect(ctrl.checkAndRecordAutoSendForTest(shotA, nowMs: 1000), isTrue);
+      // Same screenshot signature 2.8s later must be suppressed.
+      expect(ctrl.checkAndRecordAutoSendForTest(shotA, nowMs: 3800), isFalse);
+      // Different screenshot immediately allowed.
+      expect(ctrl.checkAndRecordAutoSendForTest(shotB, nowMs: 4000), isTrue);
+      // ShotA still suppressed within 5-minute window even after shotB intervened.
+      expect(ctrl.checkAndRecordAutoSendForTest(shotA, nowMs: 5400), isFalse);
     });
   });
 }

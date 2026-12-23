@@ -85,6 +85,12 @@ class ClipboardSyncService {
       if (hash == _lastSeenHash) return;
       _lastSeenHash = hash;
 
+      // Never sync device-local Android content:// URIs (e.g. MediaStore URI coerced
+      // to text by Clipboard.getData when a media clip is placed on Android clipboard).
+      if (text.trimLeft().startsWith('content://')) {
+        return;
+      }
+
       if (_recentAppliedHashes.remove(hash)) {
         // This change came from a remote LinkDrop device or an in-app copy; never echo it back.
         return;

@@ -230,26 +230,28 @@ class _LivePulseDotState extends State<LivePulseDot>
         ),
       );
     }
-    return AnimatedBuilder(
-      animation: _ctrl,
-      builder: (_, _) {
-        final glow = 0.20 + (_ctrl.value * 0.28);
-        return Container(
-          width: widget.size,
-          height: widget.size,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            color: c.online,
-            boxShadow: [
-              BoxShadow(
-                color: c.online.withValues(alpha: glow),
-                blurRadius: 7,
-                spreadRadius: 1.5,
-              ),
-            ],
-          ),
-        );
-      },
+    return RepaintBoundary(
+      child: AnimatedBuilder(
+        animation: _ctrl,
+        builder: (_, _) {
+          final glow = 0.20 + (_ctrl.value * 0.28);
+          return Container(
+            width: widget.size,
+            height: widget.size,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: c.online,
+              boxShadow: [
+                BoxShadow(
+                  color: c.online.withValues(alpha: glow),
+                  blurRadius: 7,
+                  spreadRadius: 1.5,
+                ),
+              ],
+            ),
+          );
+        },
+      ),
     );
   }
 }
