@@ -111,8 +111,43 @@ Future<void> main(List<String> args) async {
   var autoSyncFiles = true;
   String? lastClipSig;
   final appliedSignatures = <String>{};
+  final receivedOrigins = <String, ({String id, String name})>{};
+  final receivedFileSizes = <int>{};
   var pollingClip = false;
   var writingClip = false;
+  var clipEpoch = 0;
+
+  void recordReceivedOrigin(
+    String? key, {
+    required String senderId,
+    String senderName = '',
+  }) {
+    if (key == null || key.isEmpty) return;
+    if (senderId.isEmpty && senderName.isEmpty) return;
+    receivedOrigins.remove(key);
+    receivedOrigins[key] = (id: senderId, name: senderName);
+    while (receivedOrigins.length > 250) {
+      receivedOrigins.remove(receivedOrigins.keys.first);
+    }
+  }
+
+  void recordReceivedFileSize(int bytes) {
+    if (bytes <= 0) return;
+    receivedFileSizes.remove(bytes);
+    receivedFileSizes.add(bytes);
+    while (receivedFileSizes.length > 250) {
+      receivedFileSizes.remove(receivedFileSizes.first);
+    }
+  }
+
+  bool isOriginPeer(PeerDevice d, ({String id, String name})? origin) {
+    if (origin == null) return false;
+    if (origin.id.isNotEmpty && d.id == origin.id) return true;
+    if (origin.id.isEmpty && origin.name.isNotEmpty && d.name == origin.name) {
+      return true;
+    }
+    return false;
+  }
 
   void addClipHistory(ClipboardEntry entry) {
     clipboardHistory.removeWhere((e) => e['sha256'] == entry.sha256Hex);
@@ -129,60 +164,92 @@ Future<void> main(List<String> args) async {
 
   Future<bool> applyLocalText(String text, String sig) async {
     writingClip = true;
+    clipEpoch++;
     try {
       lastClipSig = sig;
       appliedSignatures.add(sig);
       final ok = await richClip.writeText(text);
       if (ok) {
         final post = await richClip.readSnapshot();
-        if (post.signature.isNotEmpty) {
+        if (post.kind == RichClipboardKind.text && post.signature.isNotEmpty) {
           lastClipSig = post.pollKey;
           appliedSignatures.add(post.signature);
         }
       }
       return ok;
     } finally {
+      clipEpoch++;
       writingClip = false;
     }
   }
 
-  Future<bool> applyLocalImage(String path, String? sig) async {
+  Future<bool> applyLocalImage(
+    String path,
+    String? sig, {
+    ({String id, String name})? origin,
+  }) async {
     writingClip = true;
+    clipEpoch++;
     try {
-      if (sig != null && sig.isNotEmpty) {
-        lastClipSig = sig;
-        appliedSignatures.add(sig);
+      final effectiveSha = (sig != null && sig.isNotEmpty)
+          ? sig
+          : await RichClipboardService.computeFileSha256(path);
+      if (effectiveSha != null && effectiveSha.isNotEmpty) {
+        lastClipSig = effectiveSha;
+        appliedSignatures.add(effectiveSha);
       }
       final ok = await richClip.writeImage(path);
       if (ok) {
         final post = await richClip.readSnapshot();
-        if (post.signature.isNotEmpty) {
+        if (post.kind == RichClipboardKind.image && post.signature.isNotEmpty) {
           lastClipSig = post.pollKey;
           appliedSignatures.add(post.signature);
+          if (origin != null) {
+            recordReceivedOrigin(
+              post.signature,
+              senderId: origin.id,
+              senderName: origin.name,
+            );
+          }
         }
       }
       return ok;
     } finally {
+      clipEpoch++;
       writingClip = false;
     }
   }
 
-  Future<bool> applyLocalFiles(List<String> paths) async {
+  Future<bool> applyLocalFiles(
+    List<String> paths, {
+    ({String id, String name})? origin,
+  }) async {
     writingClip = true;
+    clipEpoch++;
     try {
+      if (origin != null) {
+        for (final fp in paths) {
+          recordReceivedOrigin(
+            p.normalize(fp),
+            senderId: origin.id,
+            senderName: origin.name,
+          );
+        }
+      }
       final sig = await RichClipboardService.computeFileListSignature(paths);
       lastClipSig = sig;
       appliedSignatures.add(sig);
       final ok = await richClip.writeFiles(paths);
       if (ok) {
         final post = await richClip.readSnapshot();
-        if (post.signature.isNotEmpty) {
+        if (post.kind == RichClipboardKind.files && post.signature.isNotEmpty) {
           lastClipSig = post.pollKey;
           appliedSignatures.add(post.signature);
         }
       }
       return ok;
     } finally {
+      clipEpoch++;
       writingClip = false;
     }
   }
@@ -190,10 +257,14 @@ Future<void> main(List<String> args) async {
   Future<Map<String, dynamic>> pushClipToPeers(
     ClipboardEntry entry, {
     String? onlyPeerId,
+    bool isAutoSync = false,
   }) async {
+    final origin = isAutoSync ? receivedOrigins[entry.sha256Hex] : null;
     final targets = onlyPeerId != null
         ? peers.where((d) => d.id == onlyPeerId).toList()
-        : peers.where((d) => d.permissions.sendClipboard).toList();
+        : peers
+            .where((d) => d.permissions.sendClipboard && !isOriginPeer(d, origin))
+            .toList();
     if (targets.isEmpty) {
       return {'ok': false, 'sent': 0, 'error': '没有开启剪贴板发出的目标设备'};
     }
@@ -222,10 +293,19 @@ Future<void> main(List<String> args) async {
   Future<Map<String, dynamic>> pushImageSnapshotToPeers(
     RichClipboardSnapshot snap, {
     String? onlyPeerId,
+    bool isAutoSync = false,
   }) async {
+    final origin = isAutoSync
+        ? (receivedOrigins[snap.signature] ??
+            (snap.imagePath != null
+                ? receivedOrigins[p.normalize(snap.imagePath!)]
+                : null))
+        : null;
     final targets = onlyPeerId != null
         ? peers.where((d) => d.id == onlyPeerId).toList()
-        : peers.where((d) => d.permissions.sendClipboard).toList();
+        : peers
+            .where((d) => d.permissions.sendClipboard && !isOriginPeer(d, origin))
+            .toList();
     if (targets.isEmpty) {
       return {'ok': false, 'sent': 0, 'error': '没有开启剪贴板发出的目标设备'};
     }
@@ -305,6 +385,7 @@ Future<void> main(List<String> args) async {
   Future<Map<String, dynamic>> pushFilesSnapshotToPeers(
     RichClipboardSnapshot snap, {
     String? onlyPeerId,
+    bool isAutoSync = false,
   }) async {
     final targets = onlyPeerId != null
         ? peers.where((d) => d.id == onlyPeerId).toList()
@@ -338,6 +419,17 @@ Future<void> main(List<String> args) async {
     for (final file in allowed) {
       final fileName = p.basename(file.path);
       final fileSize = await file.length();
+      ({String id, String name})? origin;
+      if (isAutoSync) {
+        origin = receivedOrigins[p.normalize(file.path)];
+        if (origin == null && receivedFileSizes.contains(fileSize)) {
+          final hash = await RichClipboardService.computeFileSha256(file.path);
+          if (hash != null) origin = receivedOrigins[hash];
+        }
+      }
+      final fileTargets =
+          targets.where((d) => !isOriginPeer(d, origin)).toList();
+      if (fileTargets.isEmpty) continue;
       final mime = _guessMimeType(file.path);
       final offerId = server.registerOutgoingOffer(
         filePath: file.path,
@@ -346,7 +438,7 @@ Future<void> main(List<String> args) async {
       );
       var sentTo = 0;
       await Future.wait(
-        targets.map((target) async {
+        fileTargets.map((target) async {
           if (preferredIp != '127.0.0.1') {
             final offer = IncomingFileOffer(
               offerId: offerId,
@@ -481,6 +573,21 @@ Future<void> main(List<String> args) async {
       final hash = sha256Hex.isNotEmpty
           ? sha256Hex
           : ClipboardEntry.computeHash('$fileName:$bytesReceived:$ts');
+      final origin = (id: senderId, name: senderName);
+      recordReceivedOrigin(hash, senderId: senderId, senderName: senderName);
+      recordReceivedOrigin(
+        p.normalize(savedPath),
+        senderId: senderId,
+        senderName: senderName,
+      );
+      if (localCachePath != null && localCachePath.isNotEmpty) {
+        recordReceivedOrigin(
+          p.normalize(localCachePath),
+          senderId: senderId,
+          senderName: senderName,
+        );
+      }
+      recordReceivedFileSize(bytesReceived);
 
       if (isImg && (clipKind == 'clipboard_image' || perms.receiveClipboard)) {
         addClipHistory(
@@ -500,7 +607,7 @@ Future<void> main(List<String> args) async {
           ),
         );
         if (perms.receiveClipboard) {
-          final wrote = await applyLocalImage(savedPath, hash);
+          final wrote = await applyLocalImage(savedPath, hash, origin: origin);
           if (wrote) {
             stdout.writeln('  -> 已写入电脑图片剪贴板（可直接 Ctrl+V 粘贴）');
           }
@@ -524,7 +631,7 @@ Future<void> main(List<String> args) async {
           ),
         );
         if (perms.receiveClipboard) {
-          final wrote = await applyLocalFiles([savedPath]);
+          final wrote = await applyLocalFiles([savedPath], origin: origin);
           if (wrote) {
             stdout.writeln('  -> 已写入电脑文件剪贴板（可在文件夹直接 Ctrl+V 粘贴）');
           }
@@ -534,6 +641,11 @@ Future<void> main(List<String> args) async {
     onClipboardReceived: (entry) async {
       stdout.writeln(
         '[CLIPBOARD] from ${entry.originDeviceName}: ${entry.text}',
+      );
+      recordReceivedOrigin(
+        entry.sha256Hex,
+        senderId: entry.originDeviceId,
+        senderName: entry.originDeviceName,
       );
       addClipHistory(entry);
       final wrote = await applyLocalText(entry.text, entry.sha256Hex);
@@ -849,9 +961,11 @@ Future<void> main(List<String> args) async {
       Timer.periodic(const Duration(milliseconds: 1400), (_) async {
     if (pollingClip || writingClip) return;
     if (!autoSyncClipboard && !autoSyncImages && !autoSyncFiles) return;
+    final epoch = clipEpoch;
     pollingClip = true;
     try {
       final snap = await richClip.readSnapshot();
+      if (writingClip || epoch != clipEpoch) return;
       if (snap.kind == RichClipboardKind.empty || snap.signature.isEmpty) {
         return;
       }
@@ -881,16 +995,16 @@ Future<void> main(List<String> args) async {
           timestampMs: DateTime.now().millisecondsSinceEpoch,
           isIncoming: false,
         );
-        final res = await pushClipToPeers(entry);
+        final res = await pushClipToPeers(entry, isAutoSync: true);
         if ((res['sent'] as int? ?? 0) > 0) {
           stdout.writeln(
             '[CLIPBOARD -> ${res['sent']}台设备] ${text.length > 60 ? '${text.substring(0, 60)}...' : text}',
           );
         }
       } else if (snap.kind == RichClipboardKind.image && autoSyncImages) {
-        await pushImageSnapshotToPeers(snap);
+        await pushImageSnapshotToPeers(snap, isAutoSync: true);
       } else if (snap.kind == RichClipboardKind.files && autoSyncFiles) {
-        await pushFilesSnapshotToPeers(snap);
+        await pushFilesSnapshotToPeers(snap, isAutoSync: true);
       }
     } finally {
       pollingClip = false;

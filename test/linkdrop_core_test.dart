@@ -1,10 +1,12 @@
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:linkdrop/models/clipboard_item.dart';
 import 'package:linkdrop/models/device.dart';
 import 'package:linkdrop/models/transfer_record.dart';
+import 'package:linkdrop/services/clipboard_sync_service.dart';
 import 'package:linkdrop/services/linkdrop_client.dart';
 import 'package:linkdrop/services/linkdrop_server.dart';
 import 'package:linkdrop/services/rich_clipboard_service.dart';
@@ -442,6 +444,76 @@ void main() {
       expect(res.ok, isTrue);
       expect(res.ignoredReason, 'image_muted');
       expect(completedFiles, isEmpty);
+    });
+  });
+
+  group('ClipboardSyncService anti-loop protection', () {
+    test('copyLocallyWithoutBroadcast & applyRemoteClipboard never echo back',
+        () async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      var mockClipboardText = '';
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          final args = call.arguments as Map<dynamic, dynamic>;
+          mockClipboardText = (args['text'] as String?) ?? '';
+          return null;
+        }
+        if (call.method == 'Clipboard.getData') {
+          return <String, dynamic>{'text': mockClipboardText};
+        }
+        return null;
+      });
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null);
+      });
+
+      final emitted = <String>[];
+      final svc = ClipboardSyncService(
+        pollInterval: const Duration(hours: 1),
+        onLocalClipboardChanged: (text, _) async {
+          emitted.add(text);
+        },
+      );
+      svc.start();
+      addTearDown(svc.dispose);
+
+      // 1. In-app copy of received item must never trigger outgoing broadcast.
+      await svc.copyLocallyWithoutBroadcast('/Downloads/LinkDrop/from_phone.pdf');
+      expect(mockClipboardText, '/Downloads/LinkDrop/from_phone.pdf');
+      await svc.pollNow();
+      expect(emitted, isEmpty);
+
+      // 2. Incoming remote clipboard must never echo back.
+      final remote = ClipboardEntry.create(
+        originDeviceId: 'phone-1',
+        originDeviceName: 'Xiaomi 14',
+        text: 'hello from phone',
+        isIncoming: true,
+      );
+      await svc.applyRemoteClipboard(remote);
+      expect(mockClipboardText, 'hello from phone');
+      await svc.pollNow();
+      expect(emitted, isEmpty);
+
+      // 3. Genuine external user copy MUST still broadcast once.
+      mockClipboardText = 'genuine new local copy';
+      await svc.pollNow();
+      await svc.pollNow();
+      expect(emitted, ['genuine new local copy']);
+    });
+
+    test('RichClipboardService.computeFileSha256 matches file digest',
+        () async {
+      final dir = await Directory.systemTemp.createTemp('linkdrop_sha_test_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+      final f = File(p.join(dir.path, 'sample.txt'));
+      await f.writeAsString('anti-loop test payload');
+      final expected = sha256.convert(await f.readAsBytes()).toString();
+      expect(await RichClipboardService.computeFileSha256(f.path), expected);
     });
   });
 }

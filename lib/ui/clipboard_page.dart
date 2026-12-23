@@ -1,6 +1,5 @@
 import 'dart:io';
 
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../models/clipboard_item.dart';
@@ -728,11 +727,16 @@ class _ClipboardPageState extends State<ClipboardPage> {
                   onPressed: () async {
                     if (item.isFile && item.savedPath != null) {
                       final copiedFile = await widget.controller
-                          .copyFilesToClipboard([item.savedPath!]);
+                          .copyFilesToClipboard(
+                        [item.savedPath!],
+                        originDeviceId:
+                            item.isIncoming ? item.originDeviceId : null,
+                        originDeviceName:
+                            item.isIncoming ? item.originDeviceName : null,
+                      );
                       if (!copiedFile) {
-                        await Clipboard.setData(
-                          ClipboardData(text: item.savedPath!),
-                        );
+                        await widget.controller
+                            .copyTextToLocalClipboard(item.savedPath!);
                       }
                       if (context.mounted) {
                         ScaffoldMessenger.of(context).showSnackBar(
@@ -747,7 +751,7 @@ class _ClipboardPageState extends State<ClipboardPage> {
                       }
                       return;
                     }
-                    await Clipboard.setData(ClipboardData(text: item.text));
+                    await widget.controller.copyTextToLocalClipboard(item.text);
                     if (context.mounted) {
                       ScaffoldMessenger.of(context).showSnackBar(
                         const SnackBar(content: Text('已复制到剪贴板')),
@@ -1016,6 +1020,11 @@ class _ClipboardPageState extends State<ClipboardPage> {
                       final ok = await widget.controller.copyImageToClipboard(
                         path,
                         existingUri: item.savedPath,
+                        sha256Hex: item.sha256Hex,
+                        originDeviceId:
+                            item.isIncoming ? item.originDeviceId : null,
+                        originDeviceName:
+                            item.isIncoming ? item.originDeviceName : null,
                       );
                       if (ctx.mounted) Navigator.pop(ctx);
                       if (context.mounted) {

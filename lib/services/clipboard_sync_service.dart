@@ -22,6 +22,8 @@ class ClipboardSyncService {
   String? _lastSeenHash;
   final Set<String> _recentAppliedHashes = {};
   bool _running = false;
+  bool _writing = false;
+  int _epoch = 0;
 
   bool get isRunning => _running;
 
@@ -42,8 +44,10 @@ class ClipboardSyncService {
   Future<void> pollNow() => _pollOnce();
 
   Future<void> _seedInitial() async {
+    final epoch = _epoch;
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
+      if (_writing || epoch != _epoch) return;
       final text = data?.text;
       if (text != null && text.isNotEmpty) {
         _lastSeenHash = ClipboardEntry.computeHash(text);
@@ -52,9 +56,11 @@ class ClipboardSyncService {
   }
 
   Future<void> _pollOnce() async {
-    if (!_running) return;
+    if (!_running || _writing) return;
+    final epoch = _epoch;
     try {
       final data = await Clipboard.getData(Clipboard.kTextPlain);
+      if (!_running || _writing || epoch != _epoch) return;
       final text = data?.text;
       if (text == null || text.isEmpty) return;
       if (text.length > maxTextLength) return;
@@ -64,7 +70,7 @@ class ClipboardSyncService {
       _lastSeenHash = hash;
 
       if (_recentAppliedHashes.remove(hash)) {
-        // This change came from a remote LinkDrop device; never echo it back.
+        // This change came from a remote LinkDrop device or an in-app copy; never echo it back.
         return;
       }
 
@@ -82,6 +88,8 @@ class ClipboardSyncService {
     if (entry.text.isEmpty || entry.text.length > maxTextLength) return false;
     if (_lastSeenHash == entry.sha256Hex) return false;
 
+    _writing = true;
+    _epoch++;
     _lastSeenHash = entry.sha256Hex;
     _recentAppliedHashes.add(entry.sha256Hex);
     if (_recentAppliedHashes.length > 32) {
@@ -96,6 +104,30 @@ class ClipboardSyncService {
       return true;
     } catch (_) {
       return false;
+    } finally {
+      _epoch++;
+      _writing = false;
+    }
+  }
+
+  /// Writes text to the local system clipboard intentionally (e.g., tapping "Copy"
+  /// on an existing history card) WITHOUT triggering an outgoing broadcast loop.
+  Future<void> copyLocallyWithoutBroadcast(String text) async {
+    if (text.isEmpty) return;
+    _writing = true;
+    _epoch++;
+    final hash = ClipboardEntry.computeHash(text);
+    _lastSeenHash = hash;
+    _recentAppliedHashes.add(hash);
+    if (_recentAppliedHashes.length > 32) {
+      _recentAppliedHashes.remove(_recentAppliedHashes.first);
+    }
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+    } catch (_) {
+    } finally {
+      _epoch++;
+      _writing = false;
     }
   }
 

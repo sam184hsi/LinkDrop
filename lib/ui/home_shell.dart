@@ -1,6 +1,5 @@
 import 'dart:ui';
 
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../state/app_controller.dart';
@@ -318,8 +317,8 @@ class _DesktopShell extends StatelessWidget {
                               primary: false,
                               compact: true,
                               onTap: () async {
-                                await Clipboard.setData(
-                                  ClipboardData(text: controller.myPairingUri),
+                                await controller.copyTextToLocalClipboard(
+                                  controller.myPairingUri,
                                 );
                                 if (context.mounted) {
                                   ScaffoldMessenger.of(context).showSnackBar(

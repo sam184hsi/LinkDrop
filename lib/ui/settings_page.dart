@@ -1,7 +1,6 @@
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../services/storage_service.dart';
@@ -104,8 +103,8 @@ class SettingsPage extends StatelessWidget {
                         icon: Icons.copy_rounded,
                         compact: true,
                         onTap: () async {
-                          await Clipboard.setData(
-                            ClipboardData(text: controller.myPairingUri),
+                          await controller.copyTextToLocalClipboard(
+                            controller.myPairingUri,
                           );
                           if (context.mounted) {
                             ScaffoldMessenger.of(context).showSnackBar(

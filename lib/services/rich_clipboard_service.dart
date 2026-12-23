@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -247,6 +248,17 @@ class RichClipboardService {
     return sha256.convert(utf8.encode('files:${parts.join('\n')}')).toString();
   }
 
+  static Future<String?> computeFileSha256(String path) async {
+    try {
+      final file = File(path);
+      if (!await file.exists()) return null;
+      final digest = await sha256.bind(file.openRead()).first;
+      return digest.toString();
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<RichClipboardSnapshot> _readLinuxGtk3() async {
     final dir = await _stagingDir();
     final outImg = p.join(dir.path, 'linux_clip_latest.png');
@@ -484,13 +496,40 @@ if ([System.Windows.Forms.Clipboard]::ContainsText()) {
   Future<bool> _spawnLinuxGtk3Owner(String mode, String payload) async {
     _linuxOwnerProcess?.kill();
     final b64 = base64Encode(utf8.encode(payload));
-    _linuxOwnerProcess = await Process.start(
+    final proc = await Process.start(
       'python3',
       ['-c', _linuxGtk3WriteScript, mode, b64],
       environment: _displayEnv,
     );
-    await Future<void>.delayed(const Duration(milliseconds: 140));
-    return true;
+    _linuxOwnerProcess = proc;
+
+    // Wait until the GTK3 process explicitly confirms it owns X11 CLIPBOARD
+    // so immediate post-write reads never race with Python/GTK startup.
+    final ready = Completer<bool>();
+    final sub = proc.stdout
+        .transform(utf8.decoder)
+        .transform(const LineSplitter())
+        .listen(
+          (line) {
+            if (line.trim() == 'READY' && !ready.isCompleted) {
+              ready.complete(true);
+            }
+          },
+          onDone: () {
+            if (!ready.isCompleted) ready.complete(false);
+          },
+          onError: (_) {
+            if (!ready.isCompleted) ready.complete(false);
+          },
+        );
+    try {
+      return await ready.future.timeout(
+        const Duration(milliseconds: 1500),
+        onTimeout: () => true,
+      );
+    } finally {
+      unawaited(sub.cancel());
+    }
   }
 
   Future<void> dispose() async {
@@ -639,11 +678,27 @@ gtk.gtk_clipboard_get.argtypes = [ctypes.c_void_p]
 gtk.gtk_clipboard_get.restype = ctypes.c_void_p
 
 cb = gtk.gtk_clipboard_get(gdk.gdk_atom_intern(b'CLIPBOARD', 0))
+gdk.gdk_display_get_default.restype = ctypes.c_void_p
+gdk.gdk_display_sync.argtypes = [ctypes.c_void_p]
+gtk.gtk_events_pending.restype = ctypes.c_int
+gtk.gtk_main_iteration_do.argtypes = [ctypes.c_int]
+gtk.gtk_main_iteration_do.restype = ctypes.c_int
+
+def flush_and_signal():
+    disp = gdk.gdk_display_get_default()
+    if disp:
+        gdk.gdk_display_sync(disp)
+    while gtk.gtk_events_pending():
+        gtk.gtk_main_iteration_do(0)
+    if disp:
+        gdk.gdk_display_sync(disp)
+    print('READY', flush=True)
 
 if mode == 'text':
     gtk.gtk_clipboard_set_text.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
     raw = payload.encode('utf-8')
     gtk.gtk_clipboard_set_text(cb, raw, len(raw))
+    flush_and_signal()
     gtk.gtk_main()
 elif mode == 'image':
     pixbuf_lib.gdk_pixbuf_new_from_file.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
@@ -653,6 +708,7 @@ elif mode == 'image':
     if not pb:
         sys.exit(2)
     gtk.gtk_clipboard_set_image(cb, pb)
+    flush_and_signal()
     gtk.gtk_main()
 elif mode == 'files':
     paths = json.loads(payload)
@@ -698,5 +754,6 @@ elif mode == 'files':
     cb_get = GET_CB(on_get)
     cb_clear = CLEAR_CB(on_clear)
     gtk.gtk_clipboard_set_with_data(cb, entries, 3, cb_get, cb_clear, None)
+    flush_and_signal()
     gtk.gtk_main()
 ''';

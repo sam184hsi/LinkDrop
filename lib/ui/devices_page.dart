@@ -523,8 +523,8 @@ class _LocalDeviceHeader extends StatelessWidget {
             primary: false,
             compact: true,
             onTap: () async {
-              await Clipboard.setData(
-                ClipboardData(text: controller.myPairingUri),
+              await controller.copyTextToLocalClipboard(
+                controller.myPairingUri,
               );
               if (context.mounted) {
                 ScaffoldMessenger.of(context).showSnackBar(
