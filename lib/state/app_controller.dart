@@ -87,6 +87,7 @@ class AppController extends ChangeNotifier {
   final Map<String, int> _offerNotifIds = {};
   IncomingSharePayload? _pendingShare;
   String? _serverError;
+  String? _lastSyncError;
   bool _probing = false;
 
   bool get initialized => _initialized;
@@ -102,7 +103,15 @@ class AppController extends ChangeNotifier {
   bool get serverRunning => _server?.isRunning ?? false;
   int? get boundPort => _server?.boundPort;
   String? get serverError => _serverError;
+  String? get lastSyncError => _lastSyncError;
   bool get probing => _probing;
+
+  void clearLastSyncError() {
+    if (_lastSyncError != null) {
+      _lastSyncError = null;
+      notifyListeners();
+    }
+  }
   NativeBridge get nativeBridge => _nativeBridge;
 
   String get preferredLocalIp =>
@@ -705,7 +714,7 @@ class AppController extends ChangeNotifier {
       if (snap.kind == RichClipboardKind.empty) {
         return const ClipboardPushReport(clipboardEmpty: true);
       }
-      _lastDesktopClipSig = snap.signature;
+      _lastDesktopClipSig = snap.pollKey;
       return _broadcastRichSnapshot(snap);
     }
     final text = await _clipboardSync?.readCurrentText();
@@ -1011,11 +1020,11 @@ class AppController extends ChangeNotifier {
 
   Future<void> _startDesktopClipboardMonitor() async {
     if (_desktopClipTimer != null) return;
-    // Seed current signature so startup doesn't re-broadcast stale clipboard content.
+    // Seed current key so startup doesn't re-broadcast stale clipboard content.
     try {
       final snap = await _richClipboard.readSnapshot();
       if (snap.signature.isNotEmpty) {
-        _lastDesktopClipSig = snap.signature;
+        _lastDesktopClipSig = snap.pollKey;
       }
     } catch (_) {}
     _desktopClipTimer = Timer.periodic(
@@ -1040,10 +1049,20 @@ class AppController extends ChangeNotifier {
       if (snap.kind == RichClipboardKind.empty || snap.signature.isEmpty) {
         return;
       }
-      if (snap.signature == _lastDesktopClipSig) return;
-      _lastDesktopClipSig = snap.signature;
+      if (snap.pollKey == _lastDesktopClipSig) return;
+      _lastDesktopClipSig = snap.pollKey;
       if (_appliedRichSignatures.remove(snap.signature)) return;
-      await _broadcastRichSnapshot(snap);
+      final report = await _broadcastRichSnapshot(snap);
+      if (report.failCount > 0 && report.lastError != null) {
+        final raw = report.lastError!;
+        _lastSyncError = raw.contains('401') || raw.contains('Invalid token')
+            ? '$raw（配对口令不匹配：请在「设备」页粘贴对方配对链接，或在两端的「设置」里统一口令）'
+            : raw;
+        notifyListeners();
+      } else if (report.okCount > 0 && _lastSyncError != null) {
+        _lastSyncError = null;
+        notifyListeners();
+      }
     } finally {
       _desktopClipPolling = false;
     }
@@ -1260,7 +1279,7 @@ class AppController extends ChangeNotifier {
       if (ok) {
         final post = await _richClipboard.readSnapshot();
         if (post.signature.isNotEmpty) {
-          _lastDesktopClipSig = post.signature;
+          _lastDesktopClipSig = post.pollKey;
           _appliedRichSignatures.add(post.signature);
         }
       }
@@ -1284,7 +1303,7 @@ class AppController extends ChangeNotifier {
       if (ok) {
         final post = await _richClipboard.readSnapshot();
         if (post.signature.isNotEmpty) {
-          _lastDesktopClipSig = post.signature;
+          _lastDesktopClipSig = post.pollKey;
           _appliedRichSignatures.add(post.signature);
         }
       }
@@ -1304,7 +1323,7 @@ class AppController extends ChangeNotifier {
       if (ok) {
         final post = await _richClipboard.readSnapshot();
         if (post.signature.isNotEmpty) {
-          _lastDesktopClipSig = post.signature;
+          _lastDesktopClipSig = post.pollKey;
           _appliedRichSignatures.add(post.signature);
         }
       }

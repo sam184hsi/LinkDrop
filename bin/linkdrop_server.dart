@@ -136,7 +136,7 @@ Future<void> main(List<String> args) async {
       if (ok) {
         final post = await richClip.readSnapshot();
         if (post.signature.isNotEmpty) {
-          lastClipSig = post.signature;
+          lastClipSig = post.pollKey;
           appliedSignatures.add(post.signature);
         }
       }
@@ -157,7 +157,7 @@ Future<void> main(List<String> args) async {
       if (ok) {
         final post = await richClip.readSnapshot();
         if (post.signature.isNotEmpty) {
-          lastClipSig = post.signature;
+          lastClipSig = post.pollKey;
           appliedSignatures.add(post.signature);
         }
       }
@@ -177,7 +177,7 @@ Future<void> main(List<String> args) async {
       if (ok) {
         final post = await richClip.readSnapshot();
         if (post.signature.isNotEmpty) {
-          lastClipSig = post.signature;
+          lastClipSig = post.pollKey;
           appliedSignatures.add(post.signature);
         }
       }
@@ -742,7 +742,7 @@ Future<void> main(List<String> args) async {
         if (snap.kind == RichClipboardKind.empty) {
           return jsonResp(400, {'ok': false, 'error': '电脑当前剪贴板为空'});
         }
-        lastClipSig = snap.signature;
+        lastClipSig = snap.pollKey;
         if (snap.kind == RichClipboardKind.image) {
           final res =
               await pushImageSnapshotToPeers(snap, onlyPeerId: onlyPeerId);
@@ -841,7 +841,7 @@ Future<void> main(List<String> args) async {
   // Seed initial clipboard signature so startup doesn't re-broadcast stale clipboard content.
   final initialSnap = await richClip.readSnapshot();
   if (initialSnap.signature.isNotEmpty) {
-    lastClipSig = initialSnap.signature;
+    lastClipSig = initialSnap.pollKey;
   }
 
   // Poll PC Rich Clipboard (text + screenshots/images + copied files ≤50MB).
@@ -855,8 +855,8 @@ Future<void> main(List<String> args) async {
       if (snap.kind == RichClipboardKind.empty || snap.signature.isEmpty) {
         return;
       }
-      if (snap.signature == lastClipSig) return;
-      lastClipSig = snap.signature;
+      if (snap.pollKey == lastClipSig) return;
+      lastClipSig = snap.pollKey;
       if (appliedSignatures.remove(snap.signature)) return;
 
       if (peers.where((d) => d.permissions.sendClipboard).isEmpty) {
