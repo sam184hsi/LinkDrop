@@ -10,7 +10,6 @@ class RichClipboardSnapshot {
   const RichClipboardSnapshot({
     required this.kind,
     required this.signature,
-    this.changeToken,
     this.text,
     this.imagePath,
     this.imageMimeType = 'image/png',
@@ -24,18 +23,13 @@ class RichClipboardSnapshot {
 
   final RichClipboardKind kind;
   final String signature;
-  /// Optional OS clipboard acquisition timestamp (e.g. X11 TIMESTAMP atom) so
-  /// pressing Ctrl+C again on the exact same file re-triggers a fresh offer.
-  final String? changeToken;
   final String? text;
   final String? imagePath;
   final String imageMimeType;
   final List<String> filePaths;
 
-  String get pollKey =>
-      (changeToken != null && changeToken!.isNotEmpty)
-          ? '$changeToken:$signature'
-          : signature;
+  /// Pure content-based deduplication key (never depends on volatile OS clocks).
+  String get pollKey => signature;
 }
 
 /// Cross-platform desktop Rich Clipboard engine supporting:
@@ -432,11 +426,6 @@ if ([System.Windows.Forms.Clipboard]::ContainsText()) {
     Map<String, dynamic> data,
   ) async {
     final kind = data['kind'] as String? ?? 'empty';
-    final rawTs = data['ts'];
-    final changeToken =
-        (rawTs != null && rawTs.toString().isNotEmpty && rawTs.toString() != '0')
-            ? rawTs.toString()
-            : null;
     if (kind == 'files') {
       final rawFiles = (data['files'] as List?)?.whereType<String>().toList() ??
           const <String>[];
@@ -448,7 +437,6 @@ if ([System.Windows.Forms.Clipboard]::ContainsText()) {
       return RichClipboardSnapshot(
         kind: RichClipboardKind.files,
         signature: await computeFileListSignature(valid),
-        changeToken: changeToken,
         filePaths: valid,
       );
     }
@@ -462,7 +450,6 @@ if ([System.Windows.Forms.Clipboard]::ContainsText()) {
       return RichClipboardSnapshot(
         kind: RichClipboardKind.image,
         signature: sha256.convert(bytes).toString(),
-        changeToken: changeToken,
         imagePath: path,
         imageMimeType: data['mimeType'] as String? ?? 'image/png',
       );
@@ -473,7 +460,6 @@ if ([System.Windows.Forms.Clipboard]::ContainsText()) {
       return RichClipboardSnapshot(
         kind: RichClipboardKind.text,
         signature: sha256.convert(utf8.encode(text)).toString(),
-        changeToken: changeToken,
         text: text,
       );
     }
@@ -579,12 +565,6 @@ def read_atom_bytes(atom_name):
     gtk.gtk_selection_data_free(sel)
     return data
 
-clip_ts = 0
-if 'TIMESTAMP' in target_set:
-    raw_ts = read_atom_bytes('TIMESTAMP')
-    if raw_ts and len(raw_ts) in (4, 8):
-        clip_ts = int.from_bytes(raw_ts, 'little')
-
 # 1. Copied files (Nautilus / Dolphin / Thunar / VSCode)
 if 'text/uri-list' in target_set or 'x-special/gnome-copied-files' in target_set:
     raw = read_atom_bytes('text/uri-list') or read_atom_bytes('x-special/gnome-copied-files')
@@ -597,7 +577,7 @@ if 'text/uri-list' in target_set or 'x-special/gnome-copied-files' in target_set
                 if os.path.isfile(p):
                     files.append(p)
         if files:
-            print(json.dumps({'kind': 'files', 'files': files, 'ts': clip_ts}))
+            print(json.dumps({'kind': 'files', 'files': files}))
             sys.exit(0)
 
 # 2. Copied screenshot / image
@@ -609,7 +589,7 @@ for mime in ('image/png', 'image/jpeg', 'image/webp'):
             target_path = out_img[:-4] + ext if out_img.endswith('.png') else out_img
             with open(target_path, 'wb') as f:
                 f.write(raw)
-            print(json.dumps({'kind': 'image', 'imagePath': target_path, 'mimeType': mime, 'ts': clip_ts}))
+            print(json.dumps({'kind': 'image', 'imagePath': target_path, 'mimeType': mime}))
             sys.exit(0)
 
 # 3. Plain text (supports Ctrl+C, website navigator.clipboard.writeText, Electron, terminals)
@@ -631,7 +611,7 @@ if not text:
                     break
 
 if text:
-    print(json.dumps({'kind': 'text', 'text': text, 'ts': clip_ts}))
+    print(json.dumps({'kind': 'text', 'text': text}))
     sys.exit(0)
 
 print(json.dumps({'kind': 'empty'}))

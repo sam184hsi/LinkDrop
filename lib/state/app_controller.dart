@@ -842,7 +842,24 @@ class AppController extends ChangeNotifier {
   }
 
   Future<void> _handleIncomingFileOffer(IncomingFileOffer offer) async {
-    _pendingFileOffers.removeWhere((o) => o.offerId == offer.offerId);
+    // Deduplicate both by offerId and by identical already-pending file from the same sender.
+    final dupIds = _pendingFileOffers
+        .where(
+          (o) =>
+              o.offerId == offer.offerId ||
+              (o.senderId == offer.senderId &&
+                  o.fileName == offer.fileName &&
+                  o.fileSize == offer.fileSize),
+        )
+        .map((o) => o.offerId)
+        .toList();
+    for (final oldId in dupIds) {
+      final oldNotif = _offerNotifIds.remove(oldId);
+      if (oldNotif != null) {
+        unawaited(_nativeBridge.cancelNotificationNative(oldNotif));
+      }
+    }
+    _pendingFileOffers.removeWhere((o) => dupIds.contains(o.offerId));
     _pendingFileOffers.insert(0, offer);
     if (_pendingFileOffers.length > 20) {
       _pendingFileOffers.removeRange(20, _pendingFileOffers.length);
