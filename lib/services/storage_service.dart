@@ -29,6 +29,7 @@ class AppSettings {
     this.hubPort = 53320,
     this.hubToken = '',
     this.hubName = 'LinkDrop Hub',
+    this.autoSendClipboardToHubPeers = false,
   });
 
   final String deviceId;
@@ -56,6 +57,9 @@ class AppSettings {
   final int hubPort;
   final String hubToken;
   final String hubName;
+  /// Whether newly auto-discovered Hub peers default to `sendClipboard = true`.
+  /// Defaults to false so joining a shared Hub never silently leaks local clipboard.
+  final bool autoSendClipboardToHubPeers;
 
   bool get hasHub => hubHost.trim().isNotEmpty;
 
@@ -92,6 +96,7 @@ class AppSettings {
     String? hubToken,
     String? hubName,
     bool clearHub = false,
+    bool? autoSendClipboardToHubPeers,
   }) {
     return AppSettings(
       deviceId: deviceId ?? this.deviceId,
@@ -120,6 +125,8 @@ class AppSettings {
       hubPort: clearHub ? 53320 : (hubPort ?? this.hubPort),
       hubToken: clearHub ? '' : (hubToken ?? this.hubToken),
       hubName: clearHub ? 'LinkDrop Hub' : (hubName ?? this.hubName),
+      autoSendClipboardToHubPeers:
+          autoSendClipboardToHubPeers ?? this.autoSendClipboardToHubPeers,
     );
   }
 }
@@ -146,6 +153,8 @@ class StorageService {
   static const _kHubPort = 'linkdrop_hub_port';
   static const _kHubToken = 'linkdrop_hub_token';
   static const _kHubName = 'linkdrop_hub_name';
+  static const _kAutoSendClipboardToHubPeers =
+      'linkdrop_auto_send_clipboard_hub_peers';
   static const _kPeers = 'linkdrop_peers_json';
 
   static String generateRandomToken({int length = 12}) {
@@ -234,6 +243,8 @@ class StorageService {
       hubPort: prefs.getInt(_kHubPort) ?? 53320,
       hubToken: prefs.getString(_kHubToken) ?? '',
       hubName: prefs.getString(_kHubName) ?? 'LinkDrop Hub',
+      autoSendClipboardToHubPeers:
+          prefs.getBool(_kAutoSendClipboardToHubPeers) ?? false,
     );
   }
 
@@ -260,6 +271,10 @@ class StorageService {
     await prefs.setBool(_kDeleteImageAfterShare, s.deleteImageAfterShare);
     await prefs.setBool(_kConfirmBeforeReceiveFile, s.confirmBeforeReceiveFile);
     await prefs.setInt(_kImageMuteUntilMs, s.imageMuteUntilMs);
+    await prefs.setBool(
+      _kAutoSendClipboardToHubPeers,
+      s.autoSendClipboardToHubPeers,
+    );
     if (s.hubHost.trim().isNotEmpty) {
       await prefs.setString(_kHubHost, s.hubHost.trim());
       await prefs.setInt(_kHubPort, s.hubPort);

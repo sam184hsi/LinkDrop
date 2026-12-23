@@ -168,6 +168,40 @@ Future<void> main(List<String> args) async {
   DevicePermissions lookupPermissions(String senderId) =>
       lookupPermissionsWithHost(senderId, '');
 
+  PeerDevice? lookupOfferSource(String senderId, String remoteHost) {
+    final normalizedHost =
+        LinkDropSecurity.normalizeRemoteHost(remoteHost).toLowerCase();
+    if (senderId.isNotEmpty && normalizedHost.isNotEmpty) {
+      final exact = peers
+          .where(
+            (d) =>
+                d.id == senderId &&
+                LinkDropSecurity.normalizeRemoteHost(d.host).toLowerCase() ==
+                    normalizedHost,
+          )
+          .firstOrNull;
+      if (exact != null) return exact;
+    }
+    if (normalizedHost.isNotEmpty) {
+      final byHost = peers
+          .where(
+            (d) =>
+                d.host.trim().isNotEmpty &&
+                LinkDropSecurity.normalizeRemoteHost(d.host).toLowerCase() ==
+                    normalizedHost,
+          )
+          .firstOrNull;
+      if (byHost != null) return byHost;
+    }
+    if (senderId.isNotEmpty) {
+      final byId = peers
+          .where((d) => d.id == senderId && d.host.trim().isNotEmpty)
+          .firstOrNull;
+      if (byId != null) return byId;
+    }
+    return null;
+  }
+
   final client = LinkDropClient();
   late final LinkDropServer server;
   var boundPort = port;
@@ -636,6 +670,7 @@ Future<void> main(List<String> args) async {
     ),
     permissionLookup: lookupPermissions,
     peerPermissionLookup: lookupPermissionsWithHost,
+    offerSourceLookup: lookupOfferSource,
     onPeerPaired: (peer) async {
       await upsertPeer(peer);
       stdout.writeln(
@@ -1044,13 +1079,79 @@ Future<void> main(List<String> args) async {
       final tempDir =
           Directory(p.join(Directory.systemTemp.path, 'linkdrop_pc_out'));
       final staged = await LinkDropServer.allocateUniqueFile(tempDir, fileName);
+      var keepStagedForOffer = false;
       try {
         final sink = staged.openWrite();
+        var bytesWritten = 0;
         await for (final chunk in req.read()) {
+          bytesWritten += chunk.length;
           sink.add(chunk);
         }
         await sink.flush();
         await sink.close();
+
+        Future<Map<String, dynamic>?> trySendAsOffer() async {
+          final wsConnected = server.isPeerConnectedViaWs(peer.id);
+          if (!wsConnected && preferredIp == '127.0.0.1') return null;
+          final offerId = server.registerOutgoingOffer(
+            filePath: staged.path,
+            fileName: fileName,
+            mimeType: mimeType,
+          );
+          final offer = IncomingFileOffer(
+            offerId: offerId,
+            senderId: deviceId,
+            senderName: name,
+            senderHost: preferredIp,
+            senderPort: boundPort,
+            senderToken: token,
+            fileName: fileName,
+            fileSize: bytesWritten,
+            mimeType: mimeType,
+            clipKind: 'file',
+            timestampMs: DateTime.now().millisecondsSinceEpoch,
+          );
+          if (wsConnected &&
+              server.sendWsEventToPeer(peer.id, {
+                'type': 'file_offer',
+                'payload': offer.toJson(),
+              })) {
+            keepStagedForOffer = true;
+            Timer(const Duration(minutes: 31), () {
+              unawaited(staged.delete().catchError((_) => staged));
+            });
+            return {
+              'ok': true,
+              'fileName': fileName,
+              'bytesSent': 0,
+              'savedPath': '已推送通知到 ${peer.name}，等待对方点击接收',
+            };
+          }
+          final offerRes =
+              await client.sendFileOffer(target: peer, offer: offer);
+          if (offerRes.ok) {
+            keepStagedForOffer = true;
+            Timer(const Duration(minutes: 31), () {
+              unawaited(staged.delete().catchError((_) => staged));
+            });
+            return {
+              'ok': true,
+              'fileName': fileName,
+              'bytesSent': 0,
+              'savedPath': '已推送通知到 ${peer.name}，等待对方点击接收',
+            };
+          }
+          return null;
+        }
+
+        if (server.isPeerConnectedViaWs(peer.id) ||
+            peer.platform == DevicePlatform.android) {
+          final offered = await trySendAsOffer();
+          if (offered != null) {
+            stdout.writeln('[OFFER SENT] $fileName -> ${peer.name}');
+            return jsonResp(200, offered);
+          }
+        }
 
         final result = await client.sendFile(
           target: peer,
@@ -1060,6 +1161,13 @@ Future<void> main(List<String> args) async {
           fileName: fileName,
           mimeType: mimeType,
         );
+        if (result.offerRequired) {
+          final offered = await trySendAsOffer();
+          if (offered != null) {
+            stdout.writeln('[OFFER SENT] $fileName -> ${peer.name}');
+            return jsonResp(200, offered);
+          }
+        }
         if (result.ok) {
           stdout.writeln(
             '[SENT] $fileName (${result.bytesSent} bytes) -> ${peer.name}',
@@ -1076,9 +1184,11 @@ Future<void> main(List<String> args) async {
           'error': result.error ?? '发送到目标设备失败',
         });
       } finally {
-        try {
-          if (await staged.exists()) await staged.delete();
-        } catch (_) {}
+        if (!keepStagedForOffer) {
+          try {
+            if (await staged.exists()) await staged.delete();
+          } catch (_) {}
+        }
       }
     });
 

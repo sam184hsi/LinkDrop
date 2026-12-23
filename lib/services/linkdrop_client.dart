@@ -29,6 +29,7 @@ class FileUploadResult {
     this.fileName,
     this.bytesSent = 0,
     this.ignoredReason,
+    this.offerRequired = false,
     this.error,
   });
 
@@ -37,10 +38,14 @@ class FileUploadResult {
   final String? fileName;
   final int bytesSent;
   final String? ignoredReason;
+  final bool offerRequired;
   final String? error;
 }
 
 class LinkDropClient {
+  static const int defaultMaxDownloadBytes = 4 * 1024 * 1024 * 1024; // 4 GB
+  static const Duration defaultIdleReadTimeout = Duration(seconds: 30);
+
   LinkDropClient({Duration? timeout})
       : _timeout = timeout ?? const Duration(seconds: 4);
 
@@ -140,8 +145,11 @@ class LinkDropClient {
         }),
       );
       await req.flush();
-      final resp = await req.close();
-      final body = await resp.transform(utf8.decoder).join();
+      final resp = await req.close().timeout(defaultIdleReadTimeout);
+      final body = await resp
+          .transform(utf8.decoder)
+          .join()
+          .timeout(defaultIdleReadTimeout);
 
       if (resp.statusCode == 200) {
         onProgress?.call(totalBytes, totalBytes);
@@ -155,8 +163,12 @@ class LinkDropClient {
         );
       }
       String errMsg = 'HTTP ${resp.statusCode}';
+      var offerRequired = false;
       try {
         final decoded = jsonDecode(body) as Map<String, dynamic>;
+        if (decoded['code'] == 'offer_required') {
+          offerRequired = true;
+        }
         if (decoded['error'] != null) {
           errMsg = '${resp.statusCode}: ${decoded['error']}';
         }
@@ -165,6 +177,7 @@ class LinkDropClient {
         ok: false,
         fileName: fileName,
         bytesSent: sentBytes,
+        offerRequired: offerRequired,
         error: errMsg,
       );
     } catch (e) {
@@ -291,7 +304,8 @@ class LinkDropClient {
     }
   }
 
-  /// Downloads an accepted file offer directly from the sender's server.
+  /// Downloads an accepted file offer directly from the authenticated sender
+  /// or configured Hub, rejecting redirects and enforcing size & idle timeouts.
   Future<
       ({
         bool ok,
@@ -301,31 +315,74 @@ class LinkDropClient {
       })> downloadFileOffer({
     required IncomingFileOffer offer,
     required String destPath,
+    int maxDownloadBytes = defaultMaxDownloadBytes,
+    Duration idleTimeout = defaultIdleReadTimeout,
     void Function(int receivedBytes, int totalBytes)? onProgress,
   }) async {
+    final host = offer.senderHost.trim();
+    final destFile = File(destPath);
+    if (host.isEmpty || offer.senderPort <= 0 || offer.senderPort > 65535) {
+      try {
+        if (await destFile.exists()) await destFile.delete();
+      } catch (_) {}
+      return (
+        ok: false,
+        bytesReceived: 0,
+        sha256Hex: null,
+        error: '无效的下载地址',
+      );
+    }
+
     final client = _createClient(connectionTimeout: const Duration(seconds: 10));
     IOSink? sink;
-    final destFile = File(destPath);
+    var completed = false;
     try {
       await destFile.parent.create(recursive: true);
       final uri = Uri(
         scheme: 'http',
-        host: offer.senderHost,
+        host: host,
         port: offer.senderPort,
         path: '/api/v1/files/offer/${Uri.encodeComponent(offer.offerId)}',
       );
-      final req = await client.getUrl(uri);
+      final req = await client.getUrl(uri).timeout(idleTimeout);
+      req.followRedirects = false;
+      req.maxRedirects = 0;
       if (offer.senderToken.isNotEmpty) {
         req.headers.set('X-LinkDrop-Token', offer.senderToken);
       }
-      final resp = await req.close();
+      final resp = await req.close().timeout(idleTimeout);
+      if (resp.isRedirect) {
+        try {
+          await resp.drain<void>().timeout(const Duration(seconds: 2));
+        } catch (_) {}
+        return (
+          ok: false,
+          bytesReceived: 0,
+          sha256Hex: null,
+          error: '已拒绝非法重定向 (HTTP ${resp.statusCode})',
+        );
+      }
       if (resp.statusCode != 200) {
-        final body = await resp.transform(utf8.decoder).join();
+        var body = '';
+        try {
+          body = await resp
+              .transform(utf8.decoder)
+              .join()
+              .timeout(const Duration(seconds: 5));
+        } catch (_) {}
         return (
           ok: false,
           bytesReceived: 0,
           sha256Hex: null,
           error: 'HTTP ${resp.statusCode}: $body',
+        );
+      }
+      if (resp.contentLength > maxDownloadBytes) {
+        return (
+          ok: false,
+          bytesReceived: 0,
+          sha256Hex: null,
+          error: '文件超过最大接收限制 ($maxDownloadBytes bytes)',
         );
       }
       final totalBytes =
@@ -337,10 +394,18 @@ class LinkDropClient {
       var lastNotifyMs = 0;
       onProgress?.call(0, totalBytes);
 
-      await for (final chunk in resp) {
+      await for (final chunk in resp.timeout(idleTimeout)) {
+        received += chunk.length;
+        if (received > maxDownloadBytes) {
+          return (
+            ok: false,
+            bytesReceived: received,
+            sha256Hex: null,
+            error: '文件超过最大接收限制 ($maxDownloadBytes bytes)',
+          );
+        }
         sink.add(chunk);
         hashInput.add(chunk);
-        received += chunk.length;
         final nowMs = DateTime.now().millisecondsSinceEpoch;
         if (nowMs - lastNotifyMs >= 100) {
           lastNotifyMs = nowMs;
@@ -351,6 +416,7 @@ class LinkDropClient {
       await sink.close();
       sink = null;
       hashInput.close();
+      completed = true;
       onProgress?.call(received, totalBytes > 0 ? totalBytes : received);
 
       return (
@@ -359,13 +425,14 @@ class LinkDropClient {
         sha256Hex: digestSink.value?.toString(),
         error: null,
       );
+    } on TimeoutException {
+      return (
+        ok: false,
+        bytesReceived: 0,
+        sha256Hex: null,
+        error: '下载超时（连接长时间无响应）',
+      );
     } catch (e) {
-      try {
-        await sink?.close();
-      } catch (_) {}
-      try {
-        if (await destFile.exists()) await destFile.delete();
-      } catch (_) {}
       return (
         ok: false,
         bytesReceived: 0,
@@ -373,6 +440,14 @@ class LinkDropClient {
         error: e.toString(),
       );
     } finally {
+      try {
+        await sink?.close();
+      } catch (_) {}
+      if (!completed) {
+        try {
+          if (await destFile.exists()) await destFile.delete();
+        } catch (_) {}
+      }
       client.close(force: true);
     }
   }
@@ -518,8 +593,11 @@ class LinkDropClient {
         }),
       );
       await req.flush();
-      final resp = await req.close();
-      final body = await resp.transform(utf8.decoder).join();
+      final resp = await req.close().timeout(defaultIdleReadTimeout);
+      final body = await resp
+          .transform(utf8.decoder)
+          .join()
+          .timeout(defaultIdleReadTimeout);
 
       if (resp.statusCode == 200) {
         onProgress?.call(totalBytes, totalBytes);

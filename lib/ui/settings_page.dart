@@ -354,6 +354,26 @@ class SettingsPage extends StatelessWidget {
                     ],
                   ],
                 ),
+                if (s.hasHub) ...[
+                  const SizedBox(height: 10),
+                  const Divider(),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    title: const Text(
+                      '自动向 Hub 新设备同步剪贴板',
+                      style: TextStyle(fontSize: 13.5),
+                    ),
+                    subtitle: const Text(
+                      '关闭更安全：新加入 Hub 的设备需在「设备」页手动开启「剪贴板发出」后才同步',
+                      style: TextStyle(fontSize: 11.5),
+                    ),
+                    value: s.autoSendClipboardToHubPeers,
+                    onChanged: (v) => controller.updateSettings(
+                      s.copyWith(autoSendClipboardToHubPeers: v),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),

@@ -61,6 +61,11 @@ typedef PeerPermissionLookup = DevicePermissions Function(
   String remoteHost,
 );
 
+typedef OfferSourceLookup = PeerDevice? Function(
+  String senderId,
+  String remoteHost,
+);
+
 class LinkDropServerConfig {
   const LinkDropServerConfig({
     required this.deviceId,
@@ -71,6 +76,7 @@ class LinkDropServerConfig {
     this.port = 53320,
     this.globalAcceptFiles = true,
     this.globalAcceptClipboard = true,
+    this.confirmBeforeReceiveFile = false,
     this.imageMuteUntilMs = 0,
   });
 
@@ -82,6 +88,10 @@ class LinkDropServerConfig {
   final int port;
   final bool globalAcceptFiles;
   final bool globalAcceptClipboard;
+  /// When true, ordinary files (`clipKind != 'clipboard_image'`) arriving on
+  /// direct `/api/v1/files/upload` are rejected with 409 `offer_required` so
+  /// senders must use `/api/v1/files/offer` and wait for user approval.
+  final bool confirmBeforeReceiveFile;
   final int imageMuteUntilMs;
 
   bool get isImageReceiveMuted =>
@@ -141,12 +151,15 @@ class _RelayFileEntry {
 
 class LinkDropServer {
   static const int defaultMaxRelayFileBytes = 512 * 1024 * 1024; // 512 MB
+  static const int defaultMaxUploadFileBytes = 4 * 1024 * 1024 * 1024; // 4 GB
+  static const Duration defaultStreamReadTimeout = Duration(seconds: 45);
   static const int _relayTtlMs = 15 * 60 * 1000; // 15 minutes
 
   LinkDropServer({
     required this.configProvider,
     required this.permissionLookup,
     this.peerPermissionLookup,
+    this.offerSourceLookup,
     this.onFileProgress,
     this.onFileCompleted,
     this.onFileOfferReceived,
@@ -156,11 +169,14 @@ class LinkDropServer {
     this.onPeerWsConnectionChanged,
     this.filePersistHook,
     this.maxRelayFileBytes = defaultMaxRelayFileBytes,
+    this.maxUploadFileBytes = defaultMaxUploadFileBytes,
+    this.streamReadTimeout = defaultStreamReadTimeout,
   });
 
   final LinkDropServerConfig Function() configProvider;
   final SenderPermissionLookup permissionLookup;
   final PeerPermissionLookup? peerPermissionLookup;
+  final OfferSourceLookup? offerSourceLookup;
   final FileProgressCallback? onFileProgress;
   final FileCompletedCallback? onFileCompleted;
   final FutureOr<void> Function(IncomingFileOffer offer)? onFileOfferReceived;
@@ -170,6 +186,8 @@ class LinkDropServer {
   final void Function(String peerId, bool connected)? onPeerWsConnectionChanged;
   final FilePersistHook? filePersistHook;
   final int maxRelayFileBytes;
+  final int maxUploadFileBytes;
+  final Duration streamReadTimeout;
 
   HttpServer? _httpServer;
   final Set<WebSocketChannel> _wsClients = {};
@@ -279,19 +297,50 @@ class LinkDropServer {
     return base;
   }
 
+  /// Atomically reserves a unique file path inside [dir] using OS-level
+  /// exclusive creation (`O_CREAT | O_EXCL`), preventing concurrent transfers
+  /// with identical filenames from racing and overwriting one another.
   static Future<File> allocateUniqueFile(Directory dir, String fileName) async {
     await dir.create(recursive: true);
-    var candidate = File(p.join(dir.path, fileName));
-    if (!await candidate.exists()) return candidate;
+
+    Future<File?> tryReserve(String name) async {
+      final candidate = File(p.join(dir.path, name));
+      try {
+        await candidate.create(exclusive: true);
+        return candidate;
+      } on PathExistsException {
+        return null;
+      } on FileSystemException catch (e) {
+        final code = e.osError?.errorCode;
+        if (code == 17 /* EEXIST */ ||
+            code == 80 /* ERROR_FILE_EXISTS */ ||
+            code == 183 /* ERROR_ALREADY_EXISTS */) {
+          return null;
+        }
+        rethrow;
+      }
+    }
+
+    final initial = await tryReserve(fileName);
+    if (initial != null) return initial;
 
     final ext = p.extension(fileName);
     final stem = p.basenameWithoutExtension(fileName);
     for (var i = 1; i < 10000; i++) {
-      candidate = File(p.join(dir.path, '$stem ($i)$ext'));
-      if (!await candidate.exists()) return candidate;
+      final reserved = await tryReserve('$stem ($i)$ext');
+      if (reserved != null) return reserved;
     }
-    return File(
-      p.join(dir.path, '${stem}_${DateTime.now().millisecondsSinceEpoch}$ext'),
+
+    for (var attempt = 0; attempt < 32; attempt++) {
+      final nonce = LinkDropSecurity.generateSecureToken(length: 6);
+      final reserved = await tryReserve(
+        '${stem}_${DateTime.now().microsecondsSinceEpoch}_$nonce$ext',
+      );
+      if (reserved != null) return reserved;
+    }
+    throw FileSystemException(
+      'Unable to allocate unique filename',
+      p.join(dir.path, fileName),
     );
   }
 
@@ -390,12 +439,26 @@ class LinkDropServer {
     return LinkDropSecurity.constantTimeEquals(headerToken, cfg.token);
   }
 
-  Response _jsonResponse(int statusCode, Map<String, dynamic> body) {
+  Response _jsonResponse(
+    int statusCode,
+    Map<String, dynamic> body, {
+    Map<String, String>? extraHeaders,
+  }) {
     return Response(
       statusCode,
       body: jsonEncode(body),
-      headers: {'content-type': 'application/json; charset=utf-8'},
+      headers: {
+        'content-type': 'application/json; charset=utf-8',
+        ...?extraHeaders,
+      },
     );
+  }
+
+  Future<void> _drainSmallBody(Request request, int declaredBytes) async {
+    if (declaredBytes <= 0 || declaredBytes > 256 * 1024) return;
+    try {
+      await request.read().drain<void>().timeout(const Duration(seconds: 2));
+    } catch (_) {}
   }
 
   Future<Response> _handlePair(Request request) async {
@@ -595,23 +658,41 @@ class LinkDropServer {
     var sinkClosed = false;
     var bytesReceived = 0;
     try {
-      await for (final chunk in request.read()) {
+      await for (final chunk in request.read().timeout(streamReadTimeout)) {
         bytesReceived += chunk.length;
         if (bytesReceived > maxRelayFileBytes) {
           await sink.close();
           sinkClosed = true;
           if (await spoolFile.exists()) await spoolFile.delete();
-          return _jsonResponse(413, {
-            'ok': false,
-            'error':
-                '文件超过中转上限 (${(maxRelayFileBytes / (1024 * 1024)).round()} MB)',
-          });
+          return _jsonResponse(
+            413,
+            {
+              'ok': false,
+              'error':
+                  '文件超过中转上限 (${(maxRelayFileBytes / (1024 * 1024)).round()} MB)',
+            },
+            extraHeaders: const {'connection': 'close'},
+          );
         }
         sink.add(chunk);
       }
       await sink.flush();
       await sink.close();
       sinkClosed = true;
+    } on TimeoutException {
+      if (!sinkClosed) {
+        try {
+          await sink.close();
+        } catch (_) {}
+      }
+      try {
+        if (await spoolFile.exists()) await spoolFile.delete();
+      } catch (_) {}
+      return _jsonResponse(
+        408,
+        {'ok': false, 'error': '中转上传超时，请重试'},
+        extraHeaders: const {'connection': 'close'},
+      );
     } catch (e) {
       if (!sinkClosed) {
         try {
@@ -685,24 +766,80 @@ class LinkDropServer {
     } catch (_) {
       return _jsonResponse(400, {'ok': false, 'error': 'Invalid JSON body'});
     }
-    final offer = IncomingFileOffer.fromJson(data);
-    if (offer.offerId.isEmpty || offer.senderHost.isEmpty) {
-      return _jsonResponse(400, {'ok': false, 'error': 'Missing offerId/host'});
+    final rawOffer = IncomingFileOffer.fromJson(data);
+    if (rawOffer.offerId.isEmpty) {
+      return _jsonResponse(400, {'ok': false, 'error': 'Missing offerId'});
     }
-    if (offer.senderId == cfg.deviceId) {
+    if (rawOffer.senderId == cfg.deviceId) {
       return _jsonResponse(200, {'ok': true, 'ignored': 'self-origin'});
     }
-    final perms = _resolvePermissions(request, offer.senderId);
+    final perms = _resolvePermissions(request, rawOffer.senderId);
     if (!cfg.globalAcceptFiles || !perms.allowReceiveFiles) {
       return _jsonResponse(403, {
         'ok': false,
         'error': 'File receiving is disabled for this device',
       });
     }
-    await onFileOfferReceived?.call(offer);
+
+    // Bind download endpoint to the authenticated paired peer (or TCP remoteHost
+    // when no peer registry is configured) so an untrusted JSON payload can
+    // never redirect receiver pulls toward arbitrary internal LAN/loopback URLs.
+    final remoteHost = _remoteHost(request);
+    String resolvedHost;
+    int resolvedPort;
+    String resolvedToken;
+
+    if (offerSourceLookup != null) {
+      final paired = offerSourceLookup!(rawOffer.senderId, remoteHost);
+      if (paired != null &&
+          paired.host.trim().isNotEmpty &&
+          paired.port > 0 &&
+          paired.port <= 65535) {
+        resolvedHost = paired.host.trim();
+        resolvedPort = paired.port;
+        resolvedToken =
+            paired.token.isNotEmpty ? paired.token : rawOffer.senderToken;
+      } else if (LinkDropSecurity.isLoopbackAddress(remoteHost) &&
+          rawOffer.senderPort > 0 &&
+          rawOffer.senderPort <= 65535) {
+        resolvedHost = remoteHost;
+        resolvedPort = rawOffer.senderPort;
+        resolvedToken = rawOffer.senderToken;
+      } else {
+        return _jsonResponse(403, {
+          'ok': false,
+          'error': 'Offer sender is not a paired direct device',
+        });
+      }
+    } else {
+      if (remoteHost.isEmpty ||
+          rawOffer.senderPort <= 0 ||
+          rawOffer.senderPort > 65535) {
+        return _jsonResponse(400, {'ok': false, 'error': 'Invalid offer source'});
+      }
+      resolvedHost = remoteHost;
+      resolvedPort = rawOffer.senderPort;
+      resolvedToken = rawOffer.senderToken;
+    }
+
+    final boundOffer = IncomingFileOffer(
+      offerId: rawOffer.offerId,
+      senderId: rawOffer.senderId,
+      senderName: rawOffer.senderName,
+      senderHost: resolvedHost,
+      senderPort: resolvedPort,
+      senderToken: resolvedToken,
+      fileName: rawOffer.fileName,
+      fileSize: rawOffer.fileSize,
+      mimeType: rawOffer.mimeType,
+      clipKind: rawOffer.clipKind,
+      timestampMs: rawOffer.timestampMs,
+    );
+
+    await onFileOfferReceived?.call(boundOffer);
     return _jsonResponse(200, {
       'ok': true,
-      'offerId': offer.offerId,
+      'offerId': boundOffer.offerId,
       'queued': true,
     });
   }
@@ -833,13 +970,47 @@ class LinkDropServer {
 
     final rawFileName = request.headers['x-linkdrop-file-name'] ?? 'file.bin';
     final fileName = sanitizeFileName(rawFileName);
-    final totalBytes =
-        int.tryParse(request.headers['x-linkdrop-file-size'] ?? '') ?? 0;
+    final declaredSize =
+        int.tryParse(request.headers['x-linkdrop-file-size'] ?? '') ??
+            int.tryParse(request.headers['content-length'] ?? '') ??
+            0;
+    final totalBytes = declaredSize;
     final mimeType =
         request.headers['x-linkdrop-mime-type'] ?? 'application/octet-stream';
     final clipKind =
         (request.headers['x-linkdrop-clip-kind']?.trim().toLowerCase()) ??
             'file';
+
+    // Enforce receiver-side confirmation uniformly across direct HTTP uploads
+    // for ordinary files (screenshots `clipboard_image` still land in the temp
+    // ring buffer unless muted).
+    if (clipKind != 'clipboard_image' &&
+        (cfg.confirmBeforeReceiveFile || !perms.autoAcceptFiles)) {
+      await _drainSmallBody(request, declaredSize);
+      return _jsonResponse(
+        409,
+        {
+          'ok': false,
+          'code': 'offer_required',
+          'error': '接收端开启了接收前询问，请通过文件邀约 (/api/v1/files/offer) 发送',
+        },
+        extraHeaders: const {'connection': 'close'},
+      );
+    }
+
+    if (declaredSize > maxUploadFileBytes) {
+      await _drainSmallBody(request, declaredSize);
+      return _jsonResponse(
+        413,
+        {
+          'ok': false,
+          'error':
+              '文件超过单文件接收上限 (${(maxUploadFileBytes / (1024 * 1024)).round()} MB)',
+        },
+        extraHeaders: const {'connection': 'close'},
+      );
+    }
+
     if (clipKind == 'clipboard_image' && cfg.isImageReceiveMuted) {
       try {
         await request.read().drain<void>();
@@ -869,18 +1040,48 @@ class LinkDropServer {
       completed: false,
     );
 
-    IOSink? sink;
+    final fileSink = targetFile.openWrite();
+    var sinkClosed = false;
     var bytesReceived = 0;
     final digestSink = _DigestAccumulator();
     final hashInput = sha256.startChunkedConversion(digestSink);
 
+    Future<void> closeSinkSafely() async {
+      if (sinkClosed) return;
+      sinkClosed = true;
+      try {
+        await fileSink.close();
+      } catch (_) {}
+    }
+
     try {
-      sink = targetFile.openWrite();
       var lastNotifyMs = 0;
-      await for (final chunk in request.read()) {
-        sink.add(chunk);
-        hashInput.add(chunk);
+      await for (final chunk in request.read().timeout(streamReadTimeout)) {
         bytesReceived += chunk.length;
+        if (bytesReceived > maxUploadFileBytes) {
+          await closeSinkSafely();
+          try {
+            if (await targetFile.exists()) await targetFile.delete();
+          } catch (_) {}
+          final errMsg =
+              '文件超过单文件接收上限 (${(maxUploadFileBytes / (1024 * 1024)).round()} MB)';
+          onFileProgress?.call(
+            transferId: transferId,
+            fileName: fileName,
+            senderName: senderName,
+            totalBytes: totalBytes,
+            receivedBytes: bytesReceived,
+            completed: false,
+            error: errMsg,
+          );
+          return _jsonResponse(
+            413,
+            {'ok': false, 'error': errMsg},
+            extraHeaders: const {'connection': 'close'},
+          );
+        }
+        fileSink.add(chunk);
+        hashInput.add(chunk);
         final nowMs = DateTime.now().millisecondsSinceEpoch;
         if (nowMs - lastNotifyMs >= 120) {
           lastNotifyMs = nowMs;
@@ -894,9 +1095,8 @@ class LinkDropServer {
           );
         }
       }
-      await sink.flush();
-      await sink.close();
-      sink = null;
+      await fileSink.flush();
+      await closeSinkSafely();
       hashInput.close();
 
       var finalPath = targetFile.path;
@@ -970,10 +1170,30 @@ class LinkDropServer {
         'sha256': shaHex,
         'clipKind': clipKind,
       });
-    } catch (e) {
+    } on TimeoutException {
+      await closeSinkSafely();
       try {
-        await sink?.close();
+        if (await targetFile.exists()) {
+          await targetFile.delete();
+        }
       } catch (_) {}
+      const errMsg = '文件接收超时（连接长时间无数据）';
+      onFileProgress?.call(
+        transferId: transferId,
+        fileName: fileName,
+        senderName: senderName,
+        totalBytes: totalBytes,
+        receivedBytes: bytesReceived,
+        completed: false,
+        error: errMsg,
+      );
+      return _jsonResponse(
+        408,
+        {'ok': false, 'error': errMsg},
+        extraHeaders: const {'connection': 'close'},
+      );
+    } catch (e) {
+      await closeSinkSafely();
       try {
         if (await targetFile.exists()) {
           await targetFile.delete();

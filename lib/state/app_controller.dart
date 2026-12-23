@@ -310,11 +310,14 @@ class AppController extends ChangeNotifier {
           port: s.port,
           globalAcceptFiles: s.globalAcceptFiles,
           globalAcceptClipboard: s.globalAcceptClipboard,
+          confirmBeforeReceiveFile:
+              Platform.isAndroid && s.confirmBeforeReceiveFile,
           imageMuteUntilMs: s.imageMuteUntilMs,
         );
       },
       permissionLookup: _lookupPermissions,
       peerPermissionLookup: _lookupPermissionsWithHost,
+      offerSourceLookup: _lookupOfferSource,
       onFileProgress: _handleIncomingFileProgress,
       onFileCompleted: _handleIncomingFileCompleted,
       onFileOfferReceived: _handleIncomingFileOffer,
@@ -541,6 +544,63 @@ class AppController extends ChangeNotifier {
     );
   }
 
+  /// Resolves the authoritative paired peer for direct HTTP file offers so an
+  /// offer payload cannot redirect download pulls toward arbitrary internal hosts.
+  PeerDevice? _lookupOfferSource(String senderId, String remoteHost) {
+    final normalizedHost =
+        LinkDropSecurity.normalizeRemoteHost(remoteHost).toLowerCase();
+    if (senderId.isNotEmpty && normalizedHost.isNotEmpty) {
+      final exact = _devices
+          .where(
+            (d) =>
+                d.id == senderId &&
+                LinkDropSecurity.normalizeRemoteHost(d.host).toLowerCase() ==
+                    normalizedHost,
+          )
+          .firstOrNull;
+      if (exact != null) return exact;
+    }
+    if (normalizedHost.isNotEmpty) {
+      final byHost = _devices
+          .where(
+            (d) =>
+                d.host.trim().isNotEmpty &&
+                LinkDropSecurity.normalizeRemoteHost(d.host).toLowerCase() ==
+                    normalizedHost,
+          )
+          .firstOrNull;
+      if (byHost != null) return byHost;
+    }
+    if (senderId.isNotEmpty) {
+      final byId = _devices
+          .where((d) => d.id == senderId && d.host.trim().isNotEmpty)
+          .firstOrNull;
+      if (byId != null) return byId;
+    }
+    return null;
+  }
+
+  bool _isAllowedOfferDownloadEndpoint(String host, int port) {
+    final normalized = LinkDropSecurity.normalizeRemoteHost(host).toLowerCase();
+    if (normalized.isEmpty || port <= 0 || port > 65535) return false;
+    if (settings.hasHub &&
+        LinkDropSecurity.normalizeRemoteHost(settings.hubHost).toLowerCase() ==
+            normalized &&
+        settings.hubPort == port) {
+      return true;
+    }
+    if (_devices.any(
+      (d) =>
+          d.host.trim().isNotEmpty &&
+          LinkDropSecurity.normalizeRemoteHost(d.host).toLowerCase() ==
+              normalized &&
+          d.port == port,
+    )) {
+      return true;
+    }
+    return _devices.isEmpty && LinkDropSecurity.isLoopbackAddress(normalized);
+  }
+
   Future<void> restartServer() async {
     _serverError = null;
     try {
@@ -697,20 +757,10 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  void _handleHubPeersChanged(PeerDevice hubPeer, List<HubPeerInfo> peers) {
-    if (!_isHubPeerId(hubPeer.id)) return;
-    _hubConnected = true;
-    _hubError = null;
-    final nowMs = DateTime.now().millisecondsSinceEpoch;
-    final nextMap = <String, HubPeerInfo>{};
-    for (final p in peers) {
-      if (p.id.isEmpty || p.id == settings.deviceId) continue;
-      nextMap[p.id] = p;
-    }
-    _hubPeers
-      ..clear()
-      ..addAll(nextMap);
-
+  ({List<PeerDevice> devices, bool shouldPersist}) _mergeHubPeers(
+    Map<String, HubPeerInfo> nextMap, {
+    required int nowMs,
+  }) {
     final updated = [..._devices];
     var shouldPersist = false;
 
@@ -753,6 +803,9 @@ class AppController extends ChangeNotifier {
             port: 53320,
             token: '',
             platform: hp.platform,
+            permissions: DevicePermissions(
+              sendClipboard: settings.autoSendClipboardToHubPeers,
+            ),
             isOnline: true,
             isHubReachable: true,
             lastSeenMs: nowMs,
@@ -762,12 +815,52 @@ class AppController extends ChangeNotifier {
       }
     }
 
-    _devices = _sortDevices(updated);
-    if (shouldPersist) {
+    return (devices: _sortDevices(updated), shouldPersist: shouldPersist);
+  }
+
+  void _handleHubPeersChanged(PeerDevice hubPeer, List<HubPeerInfo> peers) {
+    if (!_isHubPeerId(hubPeer.id)) return;
+    _hubConnected = true;
+    _hubError = null;
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final nextMap = <String, HubPeerInfo>{};
+    for (final p in peers) {
+      if (p.id.isEmpty || p.id == settings.deviceId) continue;
+      nextMap[p.id] = p;
+    }
+    _hubPeers
+      ..clear()
+      ..addAll(nextMap);
+
+    final merged = _mergeHubPeers(nextMap, nowMs: nowMs);
+    _devices = merged.devices;
+    if (merged.shouldPersist) {
       unawaited(_storage.saveDevices(_devices));
     }
     unawaited(_syncNativeQuickPush());
     notifyListeners();
+  }
+
+  /// Exposed for unit tests to verify Hub peer auto-discovery default permissions
+  /// via the exact production merge logic.
+  List<PeerDevice> simulateHubPeersForTest({
+    required AppSettings testSettings,
+    List<PeerDevice> existingDevices = const [],
+    required List<HubPeerInfo> incomingHubPeers,
+  }) {
+    _settings = testSettings;
+    _devices = [...existingDevices];
+    final nextMap = <String, HubPeerInfo>{};
+    for (final p in incomingHubPeers) {
+      if (p.id.isEmpty || p.id == testSettings.deviceId) continue;
+      nextMap[p.id] = p;
+    }
+    final merged = _mergeHubPeers(
+      nextMap,
+      nowMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    _devices = merged.devices;
+    return devices;
   }
 
   DevicePermissions _resolveReverseWsPermissions(
@@ -1248,6 +1341,46 @@ class AppController extends ChangeNotifier {
           );
         },
       );
+      if (result.offerRequired &&
+          _server != null &&
+          preferredLocalIp != '127.0.0.1') {
+        final offerId = _server!.registerOutgoingOffer(
+          filePath: filePath,
+          fileName: fileName,
+          mimeType: mimeType,
+        );
+        final offer = IncomingFileOffer(
+          offerId: offerId,
+          senderId: settings.deviceId,
+          senderName: settings.deviceName,
+          senderHost: preferredLocalIp,
+          senderPort: boundPort ?? settings.port,
+          senderToken: settings.token,
+          fileName: fileName,
+          fileSize: totalBytes,
+          mimeType: mimeType,
+          clipKind: 'file',
+          timestampMs: DateTime.now().millisecondsSinceEpoch,
+        );
+        final offerRes =
+            await _client.sendFileOffer(target: target, offer: offer);
+        if (offerRes.ok) {
+          _offerToTransferId[offerId] = transferId;
+          _updateTransfer(
+            transferId,
+            transferredBytes: 0,
+            status: TransferStatus.pending,
+            savedPath: '已推送通知到 ${target.name}，等待对方点击接收',
+            recordFinalSpeed: false,
+          );
+          return FileUploadResult(
+            ok: true,
+            fileName: fileName,
+            savedPath: '已发送接收询问',
+            bytesSent: 0,
+          );
+        }
+      }
       if (result.ok || !hubReachable) {
         _updateTransfer(
           transferId,
@@ -1904,6 +2037,14 @@ class AppController extends ChangeNotifier {
     );
 
     final safeName = LinkDropServer.sanitizeFileName(offer.fileName);
+    if (!_isAllowedOfferDownloadEndpoint(offer.senderHost, offer.senderPort)) {
+      _updateTransfer(
+        transferId,
+        status: TransferStatus.failed,
+        errorMessage: '已拦截未授权的下载地址 (${offer.senderHost}:${offer.senderPort})',
+      );
+      return;
+    }
     final saveDir = Directory(settings.saveDirectory);
     final stagingDir =
         Directory(p.join(Directory.systemTemp.path, 'linkdrop_offer_in'));

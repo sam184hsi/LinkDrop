@@ -13,6 +13,7 @@ import 'package:linkdrop/services/linkdrop_client.dart';
 import 'package:linkdrop/services/linkdrop_server.dart';
 import 'package:linkdrop/services/reverse_ws_manager.dart';
 import 'package:linkdrop/services/rich_clipboard_service.dart';
+import 'package:linkdrop/services/storage_service.dart';
 import 'package:linkdrop/services/tailscale_discovery.dart';
 import 'package:linkdrop/state/app_controller.dart';
 import 'package:path/path.dart' as p;
@@ -1232,6 +1233,352 @@ void main() {
       final done = tracker.finish(4 * 1024 * 1024, nowMs: 3000);
       expect(done.durationMs, 2000);
       expect(done.averageBps, closeTo(2 * 1024 * 1024, 1024));
+    });
+  });
+
+  group('Audit Plan-A Hardening', () {
+    test('direct HTTP /api/v1/files/offer binds download host/port to paired peer and blocks SSRF', () async {
+      final dir = await Directory.systemTemp.createTemp('linkdrop_ssrf_test_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      final receivedOffers = <IncomingFileOffer>[];
+      final pairedSender = PeerDevice(
+        id: 'paired-pc',
+        name: 'Paired PC',
+        host: '100.64.0.88',
+        port: 53320,
+        token: 'paired-peer-token',
+        platform: DevicePlatform.linux,
+      );
+
+      final srv = LinkDropServer(
+        configProvider: () => LinkDropServerConfig(
+          deviceId: 'rx-phone',
+          deviceName: 'Phone',
+          platform: DevicePlatform.android,
+          token: 'rx-token-1234',
+          saveDirectory: dir.path,
+          port: 0,
+        ),
+        permissionLookup: (_) => const DevicePermissions(),
+        offerSourceLookup: (senderId, remoteHost) =>
+            senderId == pairedSender.id ? pairedSender : null,
+        onFileOfferReceived: (offer) {
+          receivedOffers.add(offer);
+        },
+      );
+      final port = await srv.start(bindAddress: '127.0.0.1', port: 0);
+      addTearDown(srv.stop);
+
+      final client = LinkDropClient();
+      final target = PeerDevice(
+        id: 'rx-phone',
+        name: 'Phone',
+        host: '127.0.0.1',
+        port: port,
+        token: 'rx-token-1234',
+      );
+
+      // Sender tries to redirect download toward cloud metadata / internal router.
+      final forgedOffer = IncomingFileOffer(
+        offerId: 'offer-ssrf-1',
+        senderId: 'paired-pc',
+        senderName: 'Paired PC',
+        senderHost: '169.254.169.254',
+        senderPort: 80,
+        senderToken: 'forged-token',
+        fileName: 'secret.txt',
+        fileSize: 64,
+        mimeType: 'text/plain',
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+      );
+      final res = await client.sendFileOffer(target: target, offer: forgedOffer);
+      expect(res.ok, isTrue, reason: res.error);
+      expect(receivedOffers.length, 1);
+      expect(receivedOffers.first.senderHost, '100.64.0.88');
+      expect(receivedOffers.first.senderPort, 53320);
+      expect(receivedOffers.first.senderToken, 'paired-peer-token');
+    });
+
+    test('downloadFileOffer blocks HTTP redirects, enforces maxDownloadBytes, and enforces idleTimeout', () async {
+      final dir = await Directory.systemTemp.createTemp('linkdrop_dl_guard_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      var redirectTargetHit = false;
+      final fakeSrv = await HttpServer.bind('127.0.0.1', 0);
+      addTearDown(() => fakeSrv.close(force: true));
+
+      fakeSrv.listen((req) async {
+        if (req.uri.path == '/api/v1/files/offer/redirect-me') {
+          req.response.statusCode = HttpStatus.found;
+          req.response.headers.set('location', 'http://127.0.0.1:${fakeSrv.port}/secret');
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/secret') {
+          redirectTargetHit = true;
+          req.response.write('INTERNAL_SECRET');
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/api/v1/files/offer/too-big') {
+          req.response.statusCode = 200;
+          // Stream without Content-Length (chunked) to verify actual byte cap.
+          req.response.add(List<int>.filled(2048, 65));
+          await req.response.close();
+          return;
+        }
+        if (req.uri.path == '/api/v1/files/offer/stalled') {
+          req.response.statusCode = 200;
+          req.response.add(const [1, 2, 3, 4]);
+          await req.response.flush();
+          // Intentionally never close until client times out.
+          await Future<void>.delayed(const Duration(seconds: 5));
+          try {
+            await req.response.close();
+          } catch (_) {}
+          return;
+        }
+        req.response.statusCode = 404;
+        await req.response.close();
+      });
+
+      final client = LinkDropClient();
+
+      // 1. Redirect is rejected and redirect target is never fetched.
+      final redirDest = p.join(dir.path, 'redir.bin');
+      final redirRes = await client.downloadFileOffer(
+        offer: IncomingFileOffer(
+          offerId: 'redirect-me',
+          senderId: 's1',
+          senderName: 'S1',
+          senderHost: '127.0.0.1',
+          senderPort: fakeSrv.port,
+          senderToken: '',
+          fileName: 'redir.bin',
+          fileSize: 16,
+          timestampMs: 1,
+        ),
+        destPath: redirDest,
+      );
+      expect(redirRes.ok, isFalse);
+      expect(redirRes.error, contains('重定向'));
+      expect(redirectTargetHit, isFalse);
+      expect(await File(redirDest).exists(), isFalse);
+
+      // 2. Oversized chunked stream is aborted and partial file is removed.
+      final bigDest = p.join(dir.path, 'big.bin');
+      final bigRes = await client.downloadFileOffer(
+        offer: IncomingFileOffer(
+          offerId: 'too-big',
+          senderId: 's1',
+          senderName: 'S1',
+          senderHost: '127.0.0.1',
+          senderPort: fakeSrv.port,
+          senderToken: '',
+          fileName: 'big.bin',
+          fileSize: 100,
+          timestampMs: 1,
+        ),
+        destPath: bigDest,
+        maxDownloadBytes: 512,
+      );
+      expect(bigRes.ok, isFalse);
+      expect(bigRes.error, contains('最大接收限制'));
+      expect(await File(bigDest).exists(), isFalse);
+
+      // 3. Stalled stream aborts cleanly on idleTimeout and cleans up partial file.
+      final stallDest = p.join(dir.path, 'stall.bin');
+      final stallRes = await client.downloadFileOffer(
+        offer: IncomingFileOffer(
+          offerId: 'stalled',
+          senderId: 's1',
+          senderName: 'S1',
+          senderHost: '127.0.0.1',
+          senderPort: fakeSrv.port,
+          senderToken: '',
+          fileName: 'stall.bin',
+          fileSize: 100,
+          timestampMs: 1,
+        ),
+        destPath: stallDest,
+        idleTimeout: const Duration(milliseconds: 250),
+      );
+      expect(stallRes.ok, isFalse);
+      expect(stallRes.error, contains('超时'));
+      expect(await File(stallDest).exists(), isFalse);
+    });
+
+    test('direct upload enforces confirmBeforeReceiveFile (409 offer_required) & maxUploadFileBytes (413)', () async {
+      final dir = await Directory.systemTemp.createTemp('linkdrop_upload_guard_');
+      final saveDir = Directory(p.join(dir.path, 'saved'));
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      var confirmEnabled = true;
+      final srv = LinkDropServer(
+        configProvider: () => LinkDropServerConfig(
+          deviceId: 'rx-android',
+          deviceName: 'Android',
+          platform: DevicePlatform.android,
+          token: 'android-secret-tok',
+          saveDirectory: saveDir.path,
+          port: 0,
+          confirmBeforeReceiveFile: confirmEnabled,
+        ),
+        permissionLookup: (_) => const DevicePermissions(),
+        maxUploadFileBytes: 1024,
+      );
+      final port = await srv.start(bindAddress: '127.0.0.1', port: 0);
+      addTearDown(srv.stop);
+
+      final smallFile = File(p.join(dir.path, 'doc.pdf'));
+      await smallFile.writeAsBytes(List<int>.filled(256, 42));
+      final bigFile = File(p.join(dir.path, 'huge.bin'));
+      await bigFile.writeAsBytes(List<int>.filled(2048, 99));
+
+      final target = PeerDevice(
+        id: 'rx-android',
+        name: 'Android',
+        host: '127.0.0.1',
+        port: port,
+        token: 'android-secret-tok',
+      );
+      final client = LinkDropClient();
+
+      // 1. Ordinary file rejected with 409 offer_required while confirmBeforeReceiveFile is ON.
+      final blockedFileRes = await client.sendFile(
+        target: target,
+        senderId: 'pc-1',
+        senderName: 'PC',
+        filePath: smallFile.path,
+        fileName: 'doc.pdf',
+        clipKind: 'file',
+      );
+      expect(blockedFileRes.ok, isFalse);
+      expect(blockedFileRes.offerRequired, isTrue);
+      expect(blockedFileRes.error, contains('409'));
+      expect(await saveDir.exists(), isFalse);
+
+      // 2. Clipboard screenshot (`clipboard_image`) is still accepted directly.
+      final shotRes = await client.sendFile(
+        target: target,
+        senderId: 'pc-1',
+        senderName: 'PC',
+        filePath: smallFile.path,
+        fileName: 'shot.png',
+        mimeType: 'image/png',
+        clipKind: 'clipboard_image',
+      );
+      expect(shotRes.ok, isTrue, reason: shotRes.error);
+
+      // 3. Turning off confirmBeforeReceiveFile allows direct upload, but still enforces maxUploadFileBytes (413).
+      confirmEnabled = false;
+      final tooBigRes = await client.sendFile(
+        target: target,
+        senderId: 'pc-1',
+        senderName: 'PC',
+        filePath: bigFile.path,
+        fileName: 'huge.bin',
+        clipKind: 'file',
+      );
+      expect(tooBigRes.ok, isFalse);
+      expect(tooBigRes.error, contains('413'));
+      expect(
+        await File(p.join(saveDir.path, 'huge.bin')).exists(),
+        isFalse,
+      );
+    });
+
+    test('allocateUniqueFile atomically allocates distinct paths under concurrent same-name calls', () async {
+      final dir = await Directory.systemTemp.createTemp('linkdrop_alloc_race_');
+      addTearDown(() async {
+        if (await dir.exists()) await dir.delete(recursive: true);
+      });
+
+      final files = await Future.wait(
+        List.generate(
+          20,
+          (_) => LinkDropServer.allocateUniqueFile(dir, 'duplicate.png'),
+        ),
+      );
+      final paths = files.map((f) => f.path).toSet();
+      expect(paths.length, 20);
+      for (final f in files) {
+        expect(await f.exists(), isTrue);
+      }
+    });
+
+    test('Hub auto-discovered new peers default sendClipboard to false and preserve existing paired peers', () {
+      final ctrl = AppController();
+      final existingPeer = PeerDevice(
+        id: 'my-pc',
+        name: 'My PC',
+        host: '100.64.0.2',
+        port: 53320,
+        token: 'tok',
+        permissions: const DevicePermissions(sendClipboard: true),
+      );
+
+      final defaultSettings = AppSettings(
+        deviceId: 'self-1',
+        deviceName: 'Self',
+        token: 'self-tok',
+        port: 53320,
+        saveDirectory: '/tmp',
+        hubHost: '100.64.0.10',
+        hubPort: 53320,
+        hubToken: 'hub-tok',
+      );
+      expect(defaultSettings.autoSendClipboardToHubPeers, isFalse);
+
+      final mergedDefault = ctrl.simulateHubPeersForTest(
+        testSettings: defaultSettings,
+        existingDevices: [existingPeer],
+        incomingHubPeers: const [
+          HubPeerInfo(id: 'my-pc', name: 'My PC', platform: DevicePlatform.linux),
+          HubPeerInfo(
+            id: 'new-hub-peer',
+            name: 'Stranger Phone',
+            platform: DevicePlatform.android,
+          ),
+        ],
+      );
+      final pcAfter = mergedDefault.firstWhere((d) => d.id == 'my-pc');
+      final newPeerAfter =
+          mergedDefault.firstWhere((d) => d.id == 'new-hub-peer');
+      expect(pcAfter.permissions.sendClipboard, isTrue);
+      expect(newPeerAfter.permissions.sendClipboard, isFalse);
+      expect(newPeerAfter.permissions.receiveClipboard, isTrue);
+
+      // When user explicitly enables autoSendClipboardToHubPeers, new peers inherit true.
+      final mergedOptIn = ctrl.simulateHubPeersForTest(
+        testSettings: defaultSettings.copyWith(
+          autoSendClipboardToHubPeers: true,
+        ),
+        existingDevices: const [],
+        incomingHubPeers: const [
+          HubPeerInfo(
+            id: 'trusted-peer',
+            name: 'Trusted Pad',
+            platform: DevicePlatform.android,
+          ),
+        ],
+      );
+      expect(mergedOptIn.single.permissions.sendClipboard, isTrue);
+    });
+
+    test('Android FileProvider file_paths.xml declares open_out cache path', () async {
+      final xmlFile = File('android/app/src/main/res/xml/file_paths.xml');
+      expect(await xmlFile.exists(), isTrue);
+      final xml = await xmlFile.readAsString();
+      expect(xml, contains('name="open_out"'));
+      expect(xml, contains('path="open_out/"'));
     });
   });
 }
