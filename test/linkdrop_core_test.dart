@@ -1,0 +1,362 @@
+import 'dart:io';
+
+import 'package:crypto/crypto.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:linkdrop/models/clipboard_item.dart';
+import 'package:linkdrop/models/device.dart';
+import 'package:linkdrop/services/linkdrop_client.dart';
+import 'package:linkdrop/services/linkdrop_server.dart';
+import 'package:linkdrop/services/rich_clipboard_service.dart';
+import 'package:linkdrop/services/tailscale_discovery.dart';
+import 'package:path/path.dart' as p;
+
+void main() {
+  group('PeerDevice & Pairing URI', () {
+    test('builds and parses pairing URI roundtrip with Tailscale IP', () {
+      final uri = PeerDevice.buildPairingUri(
+        id: 'dev-win-1',
+        name: 'Windows 笔记本',
+        host: '100.64.10.20',
+        port: 53320,
+        token: 'SecretToken99',
+        platform: DevicePlatform.windows,
+      );
+
+      final parsed = PeerDevice.parsePairingUri(uri);
+      expect(parsed, isNotNull);
+      expect(parsed!.id, 'dev-win-1');
+      expect(parsed.name, 'Windows 笔记本');
+      expect(parsed.host, '100.64.10.20');
+      expect(parsed.port, 53320);
+      expect(parsed.token, 'SecretToken99');
+      expect(parsed.platform, DevicePlatform.windows);
+      expect(parsed.isTailscale, isTrue);
+    });
+
+    test('correctly distinguishes Tailscale CGNAT IPs vs LAN IPs', () {
+      expect(PeerDevice.isTailscaleIp('100.64.0.1'), isTrue);
+      expect(PeerDevice.isTailscaleIp('100.64.10.20'), isTrue);
+      expect(PeerDevice.isTailscaleIp('100.127.255.254'), isTrue);
+      expect(PeerDevice.isTailscaleIp('100.63.0.1'), isFalse);
+      expect(PeerDevice.isTailscaleIp('100.128.0.1'), isFalse);
+      expect(PeerDevice.isTailscaleIp('192.168.1.10'), isFalse);
+    });
+  });
+
+  group('Filename Sanitization', () {
+    test('strips traversal paths and illegal characters', () {
+      expect(
+        LinkDropServer.sanitizeFileName('../../etc/passwd'),
+        'passwd',
+      );
+      expect(
+        LinkDropServer.sanitizeFileName(r'C:\Users\ASUS\report:final?.pdf'),
+        'report_final_.pdf',
+      );
+      expect(
+        LinkDropServer.sanitizeFileName(Uri.encodeComponent('我的照片 01.jpg')),
+        '我的照片 01.jpg',
+      );
+    });
+  });
+
+  group('Tailscale Discovery Parser', () {
+    test('parses peers from tailscale status --json', () {
+      const sample = '''
+      {
+        "Peer": {
+          "node1": {
+            "ID": "n1",
+            "HostName": "win-laptop",
+            "OS": "windows",
+            "Online": true,
+            "Relay": "tx-cn",
+            "TailscaleIPs": ["100.64.10.20", "fd7a::1"]
+          },
+          "node2": {
+            "ID": "n2",
+            "HostName": "iphone",
+            "OS": "iOS",
+            "Online": false,
+            "Relay": "",
+            "TailscaleIPs": ["100.77.128.23"]
+          }
+        }
+      }
+      ''';
+      final peers = TailscaleDiscovery.parseTailscaleStatusJson(sample);
+      expect(peers.length, 2);
+      expect(peers.first.hostName, 'win-laptop');
+      expect(peers.first.ipv4, '100.64.10.20');
+      expect(peers.first.platform, DevicePlatform.windows);
+      expect(peers.first.online, isTrue);
+      expect(peers.first.relay, 'tx-cn');
+      expect(peers.last.platform, DevicePlatform.ios);
+    });
+  });
+
+  group('End-to-End LinkDropServer & LinkDropClient', () {
+    late Directory tempRoot;
+    late Directory saveDir;
+    late LinkDropServer server;
+    late LinkDropClient client;
+    late int boundPort;
+    final receivedClipboards = <ClipboardEntry>[];
+    final pairedPeers = <PeerDevice>[];
+    final completedFiles = <Map<String, Object?>>[];
+    var permissionsBySender = <String, DevicePermissions>{};
+
+    setUp(() async {
+      tempRoot = await Directory.systemTemp.createTemp('linkdrop_test_');
+      saveDir = Directory(p.join(tempRoot.path, 'received'));
+      receivedClipboards.clear();
+      pairedPeers.clear();
+      completedFiles.clear();
+      permissionsBySender = {
+        'sender-ok': const DevicePermissions(
+          allowReceiveFiles: true,
+          receiveClipboard: true,
+        ),
+        'sender-blocked': const DevicePermissions(
+          allowReceiveFiles: false,
+          receiveClipboard: false,
+        ),
+      };
+
+      server = LinkDropServer(
+        configProvider: () => LinkDropServerConfig(
+          deviceId: 'receiver-pc',
+          deviceName: 'Test Linux PC',
+          platform: DevicePlatform.linux,
+          token: 'top-secret-token',
+          saveDirectory: saveDir.path,
+          port: 0,
+        ),
+        permissionLookup: (senderId) =>
+            permissionsBySender[senderId] ?? const DevicePermissions(),
+        onFileCompleted: ({
+          required transferId,
+          required fileName,
+          required senderId,
+          required senderName,
+          required mimeType,
+          required clipKind,
+          required savedPath,
+          localCachePath,
+          required bytesReceived,
+          required sha256Hex,
+        }) {
+          completedFiles.add({
+            'fileName': fileName,
+            'mimeType': mimeType,
+            'clipKind': clipKind,
+            'savedPath': savedPath,
+            'localCachePath': localCachePath,
+            'sha256Hex': sha256Hex,
+          });
+        },
+        onClipboardReceived: (entry) {
+          receivedClipboards.add(entry);
+        },
+        onPeerPaired: (peer) {
+          pairedPeers.add(peer);
+        },
+      );
+      boundPort = await server.start(bindAddress: '127.0.0.1', port: 0);
+      client = LinkDropClient();
+    });
+
+    tearDown(() async {
+      await server.stop();
+      if (await tempRoot.exists()) {
+        await tempRoot.delete(recursive: true);
+      }
+    });
+
+    test('probes online server info', () async {
+      final peer = PeerDevice(
+        id: 'receiver-pc',
+        name: 'Test Linux PC',
+        host: '127.0.0.1',
+        port: boundPort,
+        token: 'top-secret-token',
+      );
+      final probe = await client.probe(peer);
+      expect(probe.online, isTrue);
+      expect(probe.remoteInfo?['deviceName'], 'Test Linux PC');
+    });
+
+    test('streams file upload, enforces token & per-device permissions',
+        () async {
+      final srcFile = File(p.join(tempRoot.path, 'hello_中文.txt'));
+      final content = List.generate(4096, (i) => 'LinkDrop line $i\n').join();
+      await srcFile.writeAsString(content);
+
+      final peerOk = PeerDevice(
+        id: 'receiver-pc',
+        name: 'Test Linux PC',
+        host: '127.0.0.1',
+        port: boundPort,
+        token: 'top-secret-token',
+      );
+
+      // 1. Authorized upload succeeds and preserves exact contents.
+      final okRes = await client.sendFile(
+        target: peerOk,
+        senderId: 'sender-ok',
+        senderName: 'Android Phone',
+        filePath: srcFile.path,
+        fileName: 'hello_中文.txt',
+      );
+      expect(okRes.ok, isTrue, reason: okRes.error);
+      expect(okRes.savedPath, isNotNull);
+      expect(await File(okRes.savedPath!).readAsString(), content);
+
+      // 2. Wrong token gets 401 rejected.
+      final badTokenRes = await client.sendFile(
+        target: peerOk.copyWith(token: 'wrong-token'),
+        senderId: 'sender-ok',
+        senderName: 'Android Phone',
+        filePath: srcFile.path,
+        fileName: 'hello_中文.txt',
+      );
+      expect(badTokenRes.ok, isFalse);
+      expect(badTokenRes.error, contains('401'));
+
+      // 3. Disallowed sender gets 403 rejected.
+      final blockedRes = await client.sendFile(
+        target: peerOk,
+        senderId: 'sender-blocked',
+        senderName: 'Blocked Phone',
+        filePath: srcFile.path,
+        fileName: 'hello_中文.txt',
+      );
+      expect(blockedRes.ok, isFalse);
+      expect(blockedRes.error, contains('403'));
+    });
+
+    test('syncs clipboard with permission check and self-origin loop guard',
+        () async {
+      final peer = PeerDevice(
+        id: 'receiver-pc',
+        name: 'Test Linux PC',
+        host: '127.0.0.1',
+        port: boundPort,
+        token: 'top-secret-token',
+      );
+
+      // Allowed sender pushes clipboard.
+      final entry = ClipboardEntry.create(
+        originDeviceId: 'sender-ok',
+        originDeviceName: 'Android Phone',
+        text: 'https://tailscale.com',
+      );
+      final res = await client.sendClipboard(target: peer, entry: entry);
+      expect(res.ok, isTrue);
+      expect(receivedClipboards.length, 1);
+      expect(receivedClipboards.first.text, 'https://tailscale.com');
+
+      // Blocked sender is rejected with 403.
+      final blocked = ClipboardEntry.create(
+        originDeviceId: 'sender-blocked',
+        originDeviceName: 'Blocked',
+        text: 'secret',
+      );
+      final resBlocked =
+          await client.sendClipboard(target: peer, entry: blocked);
+      expect(resBlocked.ok, isFalse);
+      expect(receivedClipboards.length, 1);
+
+      // Self-origin entry is silently ignored to prevent loops.
+      final selfEcho = ClipboardEntry.create(
+        originDeviceId: 'receiver-pc',
+        originDeviceName: 'Test Linux PC',
+        text: 'echo',
+      );
+      final resSelf = await client.sendClipboard(target: peer, entry: selfEcho);
+      expect(resSelf.ok, isTrue);
+      expect(receivedClipboards.length, 1);
+    });
+
+    test('supports authorized reverse pairing via /api/v1/pair', () async {
+      final peer = PeerDevice(
+        id: 'receiver-pc',
+        name: 'Test Linux PC',
+        host: '127.0.0.1',
+        port: boundPort,
+        token: 'top-secret-token',
+      );
+
+      final res = await client.pairWith(
+        target: peer,
+        selfId: 'android-1',
+        selfName: 'My Android',
+        selfHost: '100.64.10.30',
+        selfPort: 53320,
+        selfToken: 'phone-token',
+        selfPlatform: DevicePlatform.android,
+      );
+      expect(res.ok, isTrue);
+      expect(pairedPeers.length, 1);
+      expect(pairedPeers.first.host, '100.64.10.30');
+      expect(pairedPeers.first.token, 'phone-token');
+      expect(pairedPeers.first.permissions.sendClipboard, isTrue);
+      expect(pairedPeers.first.permissions.receiveClipboard, isTrue);
+    });
+
+    test(
+        'propagates clipKind=clipboard_image, local preview path, and sha256Hex in onFileCompleted',
+        () async {
+      // Minimal valid 1x1 PNG bytes
+      const pngBytes = <int>[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4,
+        0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41,
+        0x54, 0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00,
+        0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE,
+        0x42, 0x60, 0x82,
+      ];
+      final imgFile = File(p.join(tempRoot.path, 'clip_shot.png'));
+      await imgFile.writeAsBytes(pngBytes);
+      final expectedSha = sha256.convert(pngBytes).toString();
+
+      final peer = PeerDevice(
+        id: 'receiver-pc',
+        name: 'Test Linux PC',
+        host: '127.0.0.1',
+        port: boundPort,
+        token: 'top-secret-token',
+      );
+
+      final res = await client.sendFile(
+        target: peer,
+        senderId: 'sender-ok',
+        senderName: 'Linux PC',
+        filePath: imgFile.path,
+        fileName: 'clip_shot.png',
+        mimeType: 'image/png',
+        clipKind: 'clipboard_image',
+      );
+      expect(res.ok, isTrue, reason: res.error);
+      expect(completedFiles.length, 1);
+      final ev = completedFiles.first;
+      expect(ev['clipKind'], 'clipboard_image');
+      expect(ev['sha256Hex'], expectedSha);
+      final previewPath = ev['localCachePath'] as String?;
+      expect(previewPath, isNotNull);
+      expect(await File(previewPath!).exists(), isTrue);
+
+      final sig1 = await RichClipboardService.computeFileListSignature([imgFile.path]);
+      final sig2 = await RichClipboardService.computeFileListSignature([imgFile.path]);
+      expect(sig1, sig2);
+      expect(sig1.length, 64);
+
+      try {
+        await File(previewPath).delete();
+      } catch (_) {}
+    });
+  });
+}

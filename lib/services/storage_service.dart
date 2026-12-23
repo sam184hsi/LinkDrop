@@ -1,0 +1,218 @@
+import 'dart:io';
+import 'dart:math';
+
+import 'package:path/path.dart' as p;
+import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/device.dart';
+
+class AppSettings {
+  const AppSettings({
+    required this.deviceId,
+    required this.deviceName,
+    required this.token,
+    required this.port,
+    required this.saveDirectory,
+    this.safTreeUri,
+    this.safDisplayName,
+    this.globalAcceptFiles = true,
+    this.globalAcceptClipboard = true,
+    this.autoMonitorClipboard = true,
+    this.autoReturnAfterQuickShare = true,
+    this.keepAliveInBackground = true,
+    this.maxTempImages = 10,
+    this.deleteImageAfterShare = true,
+  });
+
+  final String deviceId;
+  final String deviceName;
+  final String token;
+  final int port;
+  final String saveDirectory;
+  final String? safTreeUri;
+  final String? safDisplayName;
+  final bool globalAcceptFiles;
+  final bool globalAcceptClipboard;
+  final bool autoMonitorClipboard;
+  final bool autoReturnAfterQuickShare;
+  final bool keepAliveInBackground;
+  /// Max temporary received screenshots kept in Android Gallery (0 = unlimited).
+  final int maxTempImages;
+  /// Automatically remove temporary received screenshot from Gallery after sharing.
+  final bool deleteImageAfterShare;
+
+  AppSettings copyWith({
+    String? deviceId,
+    String? deviceName,
+    String? token,
+    int? port,
+    String? saveDirectory,
+    String? safTreeUri,
+    String? safDisplayName,
+    bool clearSaf = false,
+    bool? globalAcceptFiles,
+    bool? globalAcceptClipboard,
+    bool? autoMonitorClipboard,
+    bool? autoReturnAfterQuickShare,
+    bool? keepAliveInBackground,
+    int? maxTempImages,
+    bool? deleteImageAfterShare,
+  }) {
+    return AppSettings(
+      deviceId: deviceId ?? this.deviceId,
+      deviceName: deviceName ?? this.deviceName,
+      token: token ?? this.token,
+      port: port ?? this.port,
+      saveDirectory: saveDirectory ?? this.saveDirectory,
+      safTreeUri: clearSaf ? null : (safTreeUri ?? this.safTreeUri),
+      safDisplayName:
+          clearSaf ? null : (safDisplayName ?? this.safDisplayName),
+      globalAcceptFiles: globalAcceptFiles ?? this.globalAcceptFiles,
+      globalAcceptClipboard:
+          globalAcceptClipboard ?? this.globalAcceptClipboard,
+      autoMonitorClipboard: autoMonitorClipboard ?? this.autoMonitorClipboard,
+      autoReturnAfterQuickShare:
+          autoReturnAfterQuickShare ?? this.autoReturnAfterQuickShare,
+      keepAliveInBackground:
+          keepAliveInBackground ?? this.keepAliveInBackground,
+      maxTempImages: maxTempImages ?? this.maxTempImages,
+      deleteImageAfterShare:
+          deleteImageAfterShare ?? this.deleteImageAfterShare,
+    );
+  }
+}
+
+class StorageService {
+  static const _kDeviceId = 'linkdrop_device_id';
+  static const _kDeviceName = 'linkdrop_device_name';
+  static const _kToken = 'linkdrop_token';
+  static const _kPort = 'linkdrop_port';
+  static const _kSaveDir = 'linkdrop_save_dir';
+  static const _kSafTreeUri = 'linkdrop_saf_tree_uri';
+  static const _kSafDisplayName = 'linkdrop_saf_display_name';
+  static const _kGlobalAcceptFiles = 'linkdrop_global_accept_files';
+  static const _kGlobalAcceptClipboard = 'linkdrop_global_accept_clipboard';
+  static const _kAutoMonitorClipboard = 'linkdrop_auto_monitor_clipboard';
+  static const _kAutoReturnQuickShare = 'linkdrop_auto_return_quick_share';
+  static const _kKeepAliveBackground = 'linkdrop_keep_alive_bg';
+  static const _kMaxTempImages = 'linkdrop_max_temp_images';
+  static const _kDeleteImageAfterShare = 'linkdrop_delete_image_after_share';
+  static const _kPeers = 'linkdrop_peers_json';
+
+  static String generateRandomToken({int length = 12}) {
+    const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+    final rng = Random.secure();
+    return List.generate(length, (_) => chars[rng.nextInt(chars.length)])
+        .join();
+  }
+
+  static DevicePlatform currentPlatform() {
+    if (Platform.isAndroid) return DevicePlatform.android;
+    if (Platform.isIOS) return DevicePlatform.ios;
+    if (Platform.isWindows) return DevicePlatform.windows;
+    if (Platform.isMacOS) return DevicePlatform.macos;
+    if (Platform.isLinux) return DevicePlatform.linux;
+    return DevicePlatform.unknown;
+  }
+
+  Future<String> _resolveDefaultSaveDir() async {
+    try {
+      final downloads = await getDownloadsDirectory();
+      if (downloads != null) {
+        return p.join(downloads.path, 'LinkDrop');
+      }
+    } catch (_) {}
+    try {
+      final docs = await getApplicationDocumentsDirectory();
+      return p.join(docs.path, 'LinkDrop');
+    } catch (_) {}
+    return p.join(Directory.systemTemp.path, 'LinkDrop');
+  }
+
+  Future<AppSettings> loadSettings() async {
+    final prefs = await SharedPreferences.getInstance();
+    var deviceId = prefs.getString(_kDeviceId);
+    if (deviceId == null || deviceId.isEmpty) {
+      deviceId = 'ld-${generateRandomToken(length: 10)}';
+      await prefs.setString(_kDeviceId, deviceId);
+    }
+
+    var deviceName = prefs.getString(_kDeviceName);
+    if (deviceName == null || deviceName.isEmpty) {
+      final host = () {
+        try {
+          return Platform.localHostname;
+        } catch (_) {
+          return '';
+        }
+      }();
+      deviceName = host.isNotEmpty ? host : '${currentPlatform().label} Device';
+      await prefs.setString(_kDeviceName, deviceName);
+    }
+
+    var token = prefs.getString(_kToken);
+    if (token == null || token.isEmpty) {
+      token = generateRandomToken(length: 12);
+      await prefs.setString(_kToken, token);
+    }
+
+    var saveDir = prefs.getString(_kSaveDir);
+    if (saveDir == null || saveDir.isEmpty) {
+      saveDir = await _resolveDefaultSaveDir();
+      await prefs.setString(_kSaveDir, saveDir);
+    }
+
+    return AppSettings(
+      deviceId: deviceId,
+      deviceName: deviceName,
+      token: token,
+      port: prefs.getInt(_kPort) ?? 53320,
+      saveDirectory: saveDir,
+      safTreeUri: prefs.getString(_kSafTreeUri),
+      safDisplayName: prefs.getString(_kSafDisplayName),
+      globalAcceptFiles: prefs.getBool(_kGlobalAcceptFiles) ?? true,
+      globalAcceptClipboard: prefs.getBool(_kGlobalAcceptClipboard) ?? true,
+      autoMonitorClipboard: prefs.getBool(_kAutoMonitorClipboard) ?? true,
+      autoReturnAfterQuickShare:
+          prefs.getBool(_kAutoReturnQuickShare) ?? true,
+      keepAliveInBackground: prefs.getBool(_kKeepAliveBackground) ?? true,
+      maxTempImages: prefs.getInt(_kMaxTempImages) ?? 10,
+      deleteImageAfterShare: prefs.getBool(_kDeleteImageAfterShare) ?? true,
+    );
+  }
+
+  Future<void> saveSettings(AppSettings s) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kDeviceId, s.deviceId);
+    await prefs.setString(_kDeviceName, s.deviceName);
+    await prefs.setString(_kToken, s.token);
+    await prefs.setInt(_kPort, s.port);
+    await prefs.setString(_kSaveDir, s.saveDirectory);
+    if (s.safTreeUri != null && s.safTreeUri!.isNotEmpty) {
+      await prefs.setString(_kSafTreeUri, s.safTreeUri!);
+      await prefs.setString(_kSafDisplayName, s.safDisplayName ?? s.safTreeUri!);
+    } else {
+      await prefs.remove(_kSafTreeUri);
+      await prefs.remove(_kSafDisplayName);
+    }
+    await prefs.setBool(_kGlobalAcceptFiles, s.globalAcceptFiles);
+    await prefs.setBool(_kGlobalAcceptClipboard, s.globalAcceptClipboard);
+    await prefs.setBool(_kAutoMonitorClipboard, s.autoMonitorClipboard);
+    await prefs.setBool(_kAutoReturnQuickShare, s.autoReturnAfterQuickShare);
+    await prefs.setBool(_kKeepAliveBackground, s.keepAliveInBackground);
+    await prefs.setInt(_kMaxTempImages, s.maxTempImages);
+    await prefs.setBool(_kDeleteImageAfterShare, s.deleteImageAfterShare);
+  }
+
+  Future<List<PeerDevice>> loadDevices() async {
+    final prefs = await SharedPreferences.getInstance();
+    final raw = prefs.getString(_kPeers) ?? '';
+    return PeerDevice.decodeList(raw);
+  }
+
+  Future<void> saveDevices(List<PeerDevice> devices) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_kPeers, PeerDevice.encodeList(devices));
+  }
+}

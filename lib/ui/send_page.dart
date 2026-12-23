@@ -1,0 +1,702 @@
+import 'dart:io';
+
+import 'package:file_picker/file_picker.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../models/device.dart';
+import '../models/transfer_record.dart';
+import '../state/app_controller.dart';
+import 'theme/app_theme.dart';
+import 'widgets/glass_components.dart';
+
+class SendPage extends StatefulWidget {
+  const SendPage({super.key, required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<SendPage> createState() => _SendPageState();
+}
+
+class _SendPageState extends State<SendPage> {
+  String? _selectedDeviceId;
+  bool _sending = false;
+
+  PeerDevice? _resolveTarget(List<PeerDevice> devices) {
+    if (devices.isEmpty) return null;
+    if (_selectedDeviceId != null) {
+      for (final d in devices) {
+        if (d.id == _selectedDeviceId) return d;
+      }
+    }
+    return devices.first;
+  }
+
+  Future<void> _showDevicePicker(
+    BuildContext context,
+    List<PeerDevice> devices,
+    PeerDevice? current,
+  ) async {
+    final c = AppColors.of(context);
+    final picked = await showModalBottomSheet<String>(
+      context: context,
+      showDragHandle: true,
+      builder: (ctx) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(18, 0, 18, 18),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '选择目标设备',
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.w700,
+                    color: c.textPrimary,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Flexible(
+                  child: ListView.separated(
+                    shrinkWrap: true,
+                    itemCount: devices.length,
+                    separatorBuilder: (_, _) => const SizedBox(height: 8),
+                    itemBuilder: (_, i) {
+                      final d = devices[i];
+                      final isSel = d.id == current?.id;
+                      return TactileTap(
+                        onTap: () => Navigator.pop(ctx, d.id),
+                        child: Container(
+                          padding: const EdgeInsets.all(13),
+                          decoration: BoxDecoration(
+                            color: isSel ? c.accentSoft : c.glassSubtleFill,
+                            borderRadius: BorderRadius.circular(16),
+                            border: Border.all(
+                              color: isSel
+                                  ? c.accent.withValues(alpha: 0.35)
+                                  : c.border,
+                            ),
+                          ),
+                          child: Row(
+                            children: [
+                              PlatformIconWell(
+                                platform: d.platform,
+                                active: d.isOnline,
+                                size: 40,
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      d.name,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontWeight: FontWeight.w600,
+                                        color: c.textPrimary,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      '${d.host}:${d.port}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 12,
+                                        color: c.textSecondary,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              if (isSel)
+                                Icon(
+                                  Icons.check_circle_rounded,
+                                  color: c.accent,
+                                  size: 20,
+                                ),
+                            ],
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+    if (picked != null && mounted) {
+      setState(() => _selectedDeviceId = picked);
+    }
+  }
+
+  Future<void> _pickAndSendFiles(PeerDevice target) async {
+    if (_sending) return;
+    setState(() => _sending = true);
+
+    var okCount = 0;
+    var failCount = 0;
+    String? lastError;
+
+    try {
+      if (Platform.isAndroid) {
+        final picked = await widget.controller.nativeBridge.pickFilesNative();
+        if (picked.isEmpty) return;
+        for (final f in picked) {
+          final res = await widget.controller.sendFileToDevice(
+            target: target,
+            filePath: f.path,
+            fileName: f.name,
+            mimeType: f.mimeType,
+          );
+          if (res.ok) {
+            okCount++;
+          } else {
+            failCount++;
+            lastError = res.error;
+          }
+        }
+      } else {
+        final files = await FilePicker.pickFiles();
+        if (files.isEmpty) return;
+        for (final f in files) {
+          final path = f.path;
+          if (path == null || path.isEmpty) {
+            failCount++;
+            lastError = '无法读取路径 (${f.name})';
+            continue;
+          }
+          final res = await widget.controller.sendFileToDevice(
+            target: target,
+            filePath: path,
+            fileName: f.name,
+          );
+          if (res.ok) {
+            okCount++;
+          } else {
+            failCount++;
+            lastError = res.error;
+          }
+        }
+      }
+    } catch (e) {
+      failCount++;
+      lastError = e.toString();
+    } finally {
+      if (mounted) setState(() => _sending = false);
+    }
+
+    if (!mounted || (okCount == 0 && failCount == 0)) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          failCount == 0
+              ? '已发送 $okCount 个文件到 ${target.name}'
+              : '成功 $okCount，失败 $failCount${lastError != null ? '（$lastError）' : ''}',
+        ),
+      ),
+    );
+  }
+
+  Future<void> _sendQuickTextDialog(PeerDevice target) async {
+    final ctrl = TextEditingController();
+    final text = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(
+          '发送到 ${target.name}',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        content: TextField(
+          controller: ctrl,
+          maxLines: 5,
+          minLines: 2,
+          autofocus: true,
+          decoration: const InputDecoration(
+            hintText: '输入链接、验证码或文字，直达对方剪贴板',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('取消'),
+          ),
+          GlassButton(
+            label: '发送',
+            compact: true,
+            onTap: () => Navigator.pop(ctx, ctrl.text),
+          ),
+        ],
+      ),
+    );
+    if (text == null || text.trim().isEmpty) return;
+    final res = await widget.controller.pushTextToDevice(target, text);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(
+          res.ok
+              ? '已推送到 ${target.name} 的剪贴板'
+              : '发送失败：${res.error ?? "请确认对方在线"}',
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final devices = widget.controller.devices;
+    final target = _resolveTarget(devices);
+    final transfers = widget.controller.transfers;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('传输'),
+        actions: [
+          if (transfers.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: GlassButton(
+                label: '清理',
+                primary: false,
+                compact: true,
+                onTap: widget.controller.clearCompletedTransfers,
+              ),
+            ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(18, 6, 18, 112),
+        children: [
+          const SectionHeading('目标设备'),
+          if (target == null)
+            GlassCard(
+              child: Row(
+                children: [
+                  Container(
+                    width: 42,
+                    height: 42,
+                    decoration: BoxDecoration(
+                      color: c.glassSubtleFill,
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: Icon(
+                      Icons.devices_other_rounded,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(width: 14),
+                  Expanded(
+                    child: Text(
+                      '暂无已配对设备，请先到「设备」页添加电脑或手机。',
+                      style: TextStyle(color: c.textSecondary, height: 1.4),
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else ...[
+            TactileTap(
+              onTap: devices.length > 1
+                  ? () => _showDevicePicker(context, devices, target)
+                  : widget.controller.refreshAllDevices,
+              child: GlassCard(
+                padding: const EdgeInsets.all(14),
+                child: Row(
+                  children: [
+                    PlatformIconWell(
+                      platform: target.platform,
+                      active: target.isOnline,
+                      size: 44,
+                    ),
+                    const SizedBox(width: 13),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            target.name,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 15.5,
+                              fontWeight: FontWeight.w600,
+                              color: c.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 3),
+                          Row(
+                            children: [
+                              LivePulseDot(active: target.isOnline, size: 7),
+                              const SizedBox(width: 6),
+                              Expanded(
+                                child: Text(
+                                  '${target.host}:${target.port}'
+                                  '${target.isOnline && target.latencyMs != null ? ' · ${target.latencyMs}ms' : ''}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12,
+                                    fontFamily: 'monospace',
+                                    color: c.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    if (devices.length > 1)
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: c.glassSubtleFill,
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(color: c.border, width: 0.8),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(
+                              '切换',
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: c.textPrimary,
+                              ),
+                            ),
+                            Icon(
+                              Icons.unfold_more_rounded,
+                              size: 15,
+                              color: c.textSecondary,
+                            ),
+                          ],
+                        ),
+                      )
+                    else if (target.isTailscale)
+                      const QuietBadge(text: 'Tailscale', accent: true),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: _BentoActionCard(
+                    icon: Icons.upload_file_rounded,
+                    loading: _sending,
+                    title: _sending ? '发送中...' : '发送文件',
+                    subtitle: '照片、视频与文档',
+                    emphasized: true,
+                    onTap: _sending ? null : () => _pickAndSendFiles(target),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _BentoActionCard(
+                    icon: Icons.notes_rounded,
+                    title: '发送文本',
+                    subtitle: '直达对方剪贴板',
+                    emphasized: false,
+                    onTap: () => _sendQuickTextDialog(target),
+                  ),
+                ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 24),
+          SectionHeading(
+            '传输记录',
+            trailing: QuietBadge(text: '${transfers.length}'),
+          ),
+          if (transfers.isEmpty)
+            GlassCard(
+              padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 30),
+              child: Column(
+                children: [
+                  Container(
+                    width: 48,
+                    height: 48,
+                    decoration: BoxDecoration(
+                      color: c.glassSubtleFill,
+                      shape: BoxShape.circle,
+                      border: Border.all(color: c.border),
+                    ),
+                    child: Icon(
+                      Icons.swap_vert_rounded,
+                      size: 22,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    '暂无传输记录',
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  const SizedBox(height: 5),
+                  Text(
+                    '相册点「分享 → LinkDrop」，微信文档点「用其他应用打开」均可秒发',
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      height: 1.45,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else
+            ...transfers.map((t) => _TransferTile(record: t)),
+        ],
+      ),
+    );
+  }
+}
+
+class _BentoActionCard extends StatelessWidget {
+  const _BentoActionCard({
+    required this.icon,
+    this.loading = false,
+    required this.title,
+    required this.subtitle,
+    required this.emphasized,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final bool loading;
+  final String title;
+  final String subtitle;
+  final bool emphasized;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    return TactileTap(
+      enabled: onTap != null && !loading,
+      onTap: onTap,
+      child: GlassCard(
+        radius: 20,
+        padding: const EdgeInsets.all(15),
+        tint: emphasized ? c.accent : null,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Container(
+              width: 36,
+              height: 36,
+              decoration: BoxDecoration(
+                color: emphasized
+                    ? Colors.white.withValues(alpha: 0.18)
+                    : c.glassSubtleFill,
+                borderRadius: BorderRadius.circular(11),
+              ),
+              child: Center(
+                child: loading
+                    ? const SizedBox(
+                        width: 17,
+                        height: 17,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : Icon(
+                        icon,
+                        size: 20,
+                        color: emphasized ? Colors.white : c.textPrimary,
+                      ),
+              ),
+            ),
+            const SizedBox(height: 14),
+            Text(
+              title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 15,
+                fontWeight: FontWeight.w600,
+                color: emphasized ? Colors.white : c.textPrimary,
+              ),
+            ),
+            const SizedBox(height: 2),
+            Text(
+              subtitle,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                color: emphasized
+                    ? Colors.white.withValues(alpha: 0.78)
+                    : c.textSecondary,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _TransferTile extends StatelessWidget {
+  const _TransferTile({required this.record});
+
+  final TransferRecord record;
+
+  IconData _fileIcon(String name) {
+    final lower = name.toLowerCase();
+    if (lower.endsWith('.jpg') ||
+        lower.endsWith('.jpeg') ||
+        lower.endsWith('.png') ||
+        lower.endsWith('.webp') ||
+        lower.endsWith('.heic')) {
+      return Icons.image_outlined;
+    }
+    if (lower.endsWith('.mp4') ||
+        lower.endsWith('.mov') ||
+        lower.endsWith('.mkv')) {
+      return Icons.videocam_outlined;
+    }
+    if (lower.endsWith('.pdf') ||
+        lower.endsWith('.doc') ||
+        lower.endsWith('.docx') ||
+        lower.endsWith('.txt')) {
+      return Icons.description_outlined;
+    }
+    if (lower.endsWith('.zip') ||
+        lower.endsWith('.rar') ||
+        lower.endsWith('.7z') ||
+        lower.endsWith('.tar.gz')) {
+      return Icons.folder_zip_outlined;
+    }
+    return Icons.insert_drive_file_outlined;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final isSend = record.direction == TransferDirection.sending;
+
+    return GlassCard(
+      radius: 18,
+      padding: const EdgeInsets.all(13),
+      margin: const EdgeInsets.only(bottom: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: c.glassSubtleFill,
+                  borderRadius: BorderRadius.circular(11),
+                  border: Border.all(color: c.border, width: 0.8),
+                ),
+                child: Icon(
+                  _fileIcon(record.fileName),
+                  size: 19,
+                  color: isSend ? c.accent : c.online,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      record.fileName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${isSend ? "发往" : "来自"} ${record.peerName} · ${TransferRecord.formatBytes(record.totalBytes)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 12, color: c.textSecondary),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              switch (record.status) {
+                TransferStatus.completed =>
+                  const QuietBadge(text: '已完成', success: true),
+                TransferStatus.failed =>
+                  const QuietBadge(text: '失败', danger: true),
+                TransferStatus.transferring => QuietBadge(
+                    text: '${(record.progress * 100).toStringAsFixed(0)}%',
+                    accent: true,
+                  ),
+                _ => const QuietBadge(text: '等待中'),
+              },
+            ],
+          ),
+          if (record.status == TransferStatus.failed &&
+              record.errorMessage != null) ...[
+            const SizedBox(height: 6),
+            Text(
+              record.errorMessage!,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(fontSize: 12, color: c.danger),
+            ),
+          ],
+          if (record.savedPath != null &&
+              record.status == TransferStatus.completed) ...[
+            const SizedBox(height: 6),
+            Text(
+              record.savedPath!,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontFamily: 'monospace',
+                color: c.textTertiary,
+              ),
+            ),
+          ],
+          if (record.status == TransferStatus.transferring) ...[
+            const SizedBox(height: 10),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(999),
+              child: LinearProgressIndicator(
+                value: record.progress,
+                minHeight: 4,
+                backgroundColor: c.glassSubtleFill,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}

@@ -1,0 +1,756 @@
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../models/clipboard_item.dart';
+import '../state/app_controller.dart';
+import 'theme/app_theme.dart';
+import 'widgets/glass_components.dart';
+
+class ClipboardPage extends StatefulWidget {
+  const ClipboardPage({super.key, required this.controller});
+
+  final AppController controller;
+
+  @override
+  State<ClipboardPage> createState() => _ClipboardPageState();
+}
+
+class _ClipboardPageState extends State<ClipboardPage> {
+  final _manualCtrl = TextEditingController();
+  bool _pushing = false;
+
+  @override
+  void dispose() {
+    _manualCtrl.dispose();
+    super.dispose();
+  }
+
+  void _showReport(ClipboardPushReport report) {
+    if (!mounted) return;
+    String msg;
+    if (report.clipboardEmpty) {
+      msg = '剪贴板为空，请先复制文字、截图或直接输入发送';
+    } else if (report.targetCount == 0 && report.lastError != null) {
+      msg = report.lastError!;
+    } else if (report.targetCount == 0) {
+      msg = '请先在下方打开至少一台设备的「发出」开关';
+    } else if (report.failCount == 0) {
+      msg = '已推送${report.kindLabel ?? '剪贴板'}给 ${report.okCount} 台设备';
+    } else {
+      msg =
+          '成功 ${report.okCount}，失败 ${report.failCount}（${report.lastError ?? "连接失败"}）';
+    }
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+  }
+
+  Future<void> _pushSystemClipboard() async {
+    if (_pushing) return;
+    setState(() => _pushing = true);
+    try {
+      final report = await widget.controller.pushCurrentClipboardNow();
+      _showReport(report);
+    } finally {
+      if (mounted) setState(() => _pushing = false);
+    }
+  }
+
+  Future<void> _pushManualText() async {
+    final text = _manualCtrl.text;
+    if (text.trim().isEmpty || _pushing) return;
+    setState(() => _pushing = true);
+    try {
+      final report = await widget.controller.pushManualClipboardText(text);
+      if (report.okCount > 0) _manualCtrl.clear();
+      _showReport(report);
+    } finally {
+      if (mounted) setState(() => _pushing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final settings = widget.controller.settings;
+    final devices = widget.controller.devices;
+    final history = widget.controller.clipboardHistory;
+
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('剪贴板'),
+        actions: [
+          if (history.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: GlassButton(
+                label: '清空',
+                primary: false,
+                compact: true,
+                onTap: widget.controller.clearClipboardHistory,
+              ),
+            ),
+        ],
+      ),
+      body: ListView(
+        padding: const EdgeInsets.fromLTRB(18, 6, 18, 112),
+        children: [
+          SizedBox(
+            width: double.infinity,
+            child: GlassButton(
+              label: '一键推送本机剪贴板',
+              icon: Icons.content_paste_go_rounded,
+              loading: _pushing,
+              onTap: _pushSystemClipboard,
+            ),
+          ),
+          const SizedBox(height: 12),
+          GlassCard(
+            padding: const EdgeInsets.all(14),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                TextField(
+                  controller: _manualCtrl,
+                  maxLines: 3,
+                  minLines: 1,
+                  decoration: const InputDecoration(
+                    hintText: '输入或粘贴文字，直接发送到已开启设备...',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        '支持文字、截图/图片及复制的文件（电脑端 ≤50MB）',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(fontSize: 11.5, color: c.textTertiary),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    GlassButton(
+                      label: '发送',
+                      icon: Icons.send_rounded,
+                      primary: false,
+                      compact: true,
+                      loading: _pushing,
+                      onTap: _pushManualText,
+                    ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+          if (devices.isNotEmpty) ...[
+            const SectionHeading('按设备同步权限'),
+            GlassCard(
+              padding: const EdgeInsets.symmetric(vertical: 4),
+              child: Column(
+                children: [
+                  for (var i = 0; i < devices.length; i++) ...[
+                    if (i > 0) const Divider(),
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 14,
+                        vertical: 11,
+                      ),
+                      child: Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  devices[i].name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.w600,
+                                    fontSize: 14,
+                                    color: c.textPrimary,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  devices[i].host,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontFamily: 'monospace',
+                                    color: c.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          PillToggle(
+                            label: '发出',
+                            selected: devices[i].permissions.sendClipboard,
+                            onChanged: (v) =>
+                                widget.controller.updateDevicePermissions(
+                              devices[i].id,
+                              devices[i].permissions.copyWith(sendClipboard: v),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          PillToggle(
+                            label: '接收',
+                            selected: devices[i].permissions.receiveClipboard,
+                            onChanged: (v) =>
+                                widget.controller.updateDevicePermissions(
+                              devices[i].id,
+                              devices[i]
+                                  .permissions
+                                  .copyWith(receiveClipboard: v),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: 20),
+          ],
+          const SectionHeading('全局策略'),
+          GlassCard(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Column(
+              children: [
+                SwitchListTile(
+                  title: const Text('接收远程剪贴板'),
+                  subtitle: const Text('收到推送时写入本机剪贴板'),
+                  value: settings.globalAcceptClipboard,
+                  onChanged: (v) => widget.controller.updateSettings(
+                    settings.copyWith(globalAcceptClipboard: v),
+                  ),
+                ),
+                const Divider(),
+                SwitchListTile(
+                  title: const Text('前台 / 本机复制自动推送'),
+                  subtitle: const Text('支持文字、截图/图片与文件，电脑实时同步'),
+                  value: settings.autoMonitorClipboard,
+                  onChanged: (v) => widget.controller.updateSettings(
+                    settings.copyWith(autoMonitorClipboard: v),
+                  ),
+                ),
+                if (Platform.isAndroid) ...[
+                  const Divider(),
+                  SwitchListTile(
+                    title: const Text('截图分享后自动删除'),
+                    subtitle: const Text('点弹窗或卡片的分享箭头发出后，自动清理相册临时截图'),
+                    value: settings.deleteImageAfterShare,
+                    onChanged: (v) => widget.controller.updateSettings(
+                      settings.copyWith(deleteImageAfterShare: v),
+                    ),
+                  ),
+                  const Divider(),
+                  ListTile(
+                    title: const Text('临时截图保留上限'),
+                    subtitle: Text(
+                      settings.maxTempImages > 0
+                          ? '最多保留最近 ${settings.maxTempImages} 张，超出自动删最早的（当前 ${widget.controller.trackedTempImageCount} 张）'
+                          : '不限制数量（当前 ${widget.controller.trackedTempImageCount} 张）',
+                    ),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        QuietBadge(
+                          text: settings.maxTempImages > 0
+                              ? '${settings.maxTempImages} 张'
+                              : '不限',
+                        ),
+                        const SizedBox(width: 4),
+                        Icon(
+                          Icons.chevron_right_rounded,
+                          color: c.textTertiary,
+                        ),
+                      ],
+                    ),
+                    onTap: () => _showTempImageLimitSheet(context),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 22),
+          SectionHeading(
+            '同步记录',
+            trailing: QuietBadge(text: '${history.length}'),
+          ),
+          if (history.isEmpty)
+            GlassCard(
+              padding: const EdgeInsets.symmetric(vertical: 28),
+              child: Center(
+                child: Text(
+                  '暂无同步记录',
+                  style: TextStyle(color: c.textSecondary),
+                ),
+              ),
+            )
+          else
+            ...history.map((item) => _buildHistoryCard(context, c, item)),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHistoryCard(
+    BuildContext context,
+    AppColors c,
+    ClipboardEntry item,
+  ) {
+    final dt = DateTime.fromMillisecondsSinceEpoch(item.timestampMs);
+    final timeStr =
+        '${dt.hour.toString().padLeft(2, '0')}:${dt.minute.toString().padLeft(2, '0')}:${dt.second.toString().padLeft(2, '0')}';
+    final tint = item.isIncoming ? c.online : c.accent;
+    final imgPath = item.localImagePath;
+    final hasImageFile =
+        item.isImage && imgPath != null && File(imgPath).existsSync();
+
+    final leadingIcon = item.isImage
+        ? Icons.image_outlined
+        : (item.isFile
+            ? Icons.insert_drive_file_outlined
+            : (item.isIncoming
+                ? Icons.south_west_rounded
+                : Icons.north_east_rounded));
+
+    return GlassCard(
+      radius: 18,
+      padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
+      margin: const EdgeInsets.only(bottom: 10),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            width: 32,
+            height: 32,
+            decoration: BoxDecoration(
+              color: tint.withValues(alpha: 0.14),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Icon(
+              leadingIcon,
+              size: 16,
+              color: tint,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (hasImageFile) ...[
+                  GestureDetector(
+                    onTap: () => _showImagePreview(context, item, imgPath),
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          border: Border.all(color: c.border),
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                        child: Image.file(
+                          File(imgPath),
+                          height: 140,
+                          width: double.infinity,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => Padding(
+                            padding: const EdgeInsets.all(12),
+                            child: Text(
+                              item.fileName ?? item.text,
+                              style: TextStyle(color: c.textSecondary),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    item.fileName ?? item.text,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  if (item.isKept) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      '已永久保存到相册 · 不受数量上限与分享删除影响',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w500,
+                        color: c.online,
+                      ),
+                    ),
+                  ] else if (item.savedPath?.startsWith('content://media/') ==
+                      true) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      '临时存入相册 · 微信点「+」可直接发（点保存永久保留）',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ],
+                ] else if (item.isFile) ...[
+                  Text(
+                    item.fileName ?? item.text,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                  if (item.savedPath != null && item.savedPath!.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      item.savedPath!,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontFamily: 'monospace',
+                        color: c.textSecondary,
+                      ),
+                    ),
+                  ],
+                ] else
+                  Text(
+                    item.text,
+                    maxLines: 4,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      height: 1.45,
+                      color: c.textPrimary,
+                    ),
+                  ),
+                const SizedBox(height: 4),
+                Text(
+                  '${item.isIncoming ? "来自" : "发自"} ${item.originDeviceName} · $timeStr',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: c.textTertiary,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (Platform.isAndroid && (hasImageFile || item.isFile))
+                IconButton(
+                  icon: Icon(
+                    Icons.shortcut_rounded,
+                    size: 20,
+                    color: c.accent,
+                  ),
+                  tooltip: '分享到微信/其他应用',
+                  onPressed: () async {
+                    final ok = await widget.controller.shareClipboardEntry(item);
+                    if (!ok && context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('无法调起系统分享')),
+                      );
+                    }
+                  },
+                ),
+              if (Platform.isAndroid && hasImageFile)
+                IconButton(
+                  icon: Icon(
+                    item.isKept
+                        ? Icons.download_done_rounded
+                        : Icons.download_rounded,
+                    size: 20,
+                    color: c.online,
+                  ),
+                  tooltip: item.isKept ? '已永久保存' : '永久保存到本地相册',
+                  onPressed: item.isKept
+                      ? null
+                      : () async {
+                          await widget.controller.keepClipboardEntry(item);
+                          if (context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('已永久保存到相册（不受上限与分享删除影响）'),
+                              ),
+                            );
+                          }
+                        },
+                ),
+              if (hasImageFile)
+                IconButton(
+                  icon: Icon(
+                    Icons.delete_outline_rounded,
+                    size: 19,
+                    color: c.danger,
+                  ),
+                  tooltip: '删除截图',
+                  onPressed: () async {
+                    await widget.controller.deleteClipboardEntry(item);
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('已删除截图')),
+                      );
+                    }
+                  },
+                )
+              else
+                IconButton(
+                  icon: Icon(
+                    Icons.copy_rounded,
+                    size: 18,
+                    color: c.textSecondary,
+                  ),
+                  tooltip: '复制',
+                  onPressed: () async {
+                    if (item.isFile && item.savedPath != null) {
+                      final copiedFile = await widget.controller
+                          .copyFilesToClipboard([item.savedPath!]);
+                      if (!copiedFile) {
+                        await Clipboard.setData(
+                          ClipboardData(text: item.savedPath!),
+                        );
+                      }
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              copiedFile
+                                  ? '已复制文件到剪贴板，可直接粘贴'
+                                  : '已复制文件保存路径（点上方分享箭头可发给微信）',
+                            ),
+                          ),
+                        );
+                      }
+                      return;
+                    }
+                    await Clipboard.setData(ClipboardData(text: item.text));
+                    if (context.mounted) {
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('已复制到剪贴板')),
+                      );
+                    }
+                  },
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _showTempImageLimitSheet(BuildContext context) {
+    final c = AppColors.of(context);
+    final current = widget.controller.settings.maxTempImages;
+    const options = [5, 10, 20, 50, 0];
+    showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (ctx) => Padding(
+        padding: const EdgeInsets.fromLTRB(14, 0, 14, 20),
+        child: GlassCard(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '临时截图保留上限',
+                style: TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.w600,
+                  color: c.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '仅清理 LinkDrop 同步到相册的临时截图，不会动你原本的照片',
+                style: TextStyle(fontSize: 12, color: c.textSecondary),
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: options.map((n) {
+                  final selected = current == n;
+                  final label = n == 0 ? '不限制' : '保留 $n 张';
+                  return PillToggle(
+                    label: label,
+                    selected: selected,
+                    onChanged: (_) async {
+                      await widget.controller.updateSettings(
+                        widget.controller.settings.copyWith(maxTempImages: n),
+                      );
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              n == 0 ? '已设为不限制保留数量' : '已设为最多保留最近 $n 张临时截图',
+                            ),
+                          ),
+                        );
+                      }
+                    },
+                  );
+                }).toList(),
+              ),
+              const SizedBox(height: 14),
+              const Divider(),
+              const SizedBox(height: 8),
+              GlassButton(
+                label: '立即清空已保存的临时截图（${widget.controller.trackedTempImageCount} 张）',
+                icon: Icons.delete_sweep_outlined,
+                primary: false,
+                compact: true,
+                onTap: () async {
+                  final deleted = await widget.controller.clearAllTempImages();
+                  if (ctx.mounted) Navigator.pop(ctx);
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(content: Text('已清理 $deleted 张临时截图')),
+                    );
+                  }
+                },
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _showImagePreview(
+    BuildContext context,
+    ClipboardEntry item,
+    String path,
+  ) {
+    final c = AppColors.of(context);
+    showDialog<void>(
+      context: context,
+      builder: (ctx) => Dialog(
+        backgroundColor: Colors.transparent,
+        insetPadding: const EdgeInsets.all(18),
+        child: GlassCard(
+          padding: const EdgeInsets.all(12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              ClipRRect(
+                borderRadius: BorderRadius.circular(14),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxHeight: 460),
+                  child: Image.file(File(path), fit: BoxFit.contain),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      item.fileName ?? '截图预览',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13),
+                    ),
+                  ),
+                  if (Platform.isAndroid) ...[
+                    GlassButton(
+                      label: '分享',
+                      icon: Icons.shortcut_rounded,
+                      compact: true,
+                      onTap: () async {
+                        if (ctx.mounted) Navigator.pop(ctx);
+                        await widget.controller.shareClipboardEntry(item);
+                      },
+                    ),
+                    const SizedBox(width: 4),
+                    IconButton(
+                      icon: Icon(
+                        item.isKept
+                            ? Icons.download_done_rounded
+                            : Icons.download_rounded,
+                        size: 20,
+                        color: c.online,
+                      ),
+                      tooltip: item.isKept ? '已永久保存' : '永久保存',
+                      onPressed: item.isKept
+                          ? null
+                          : () async {
+                              await widget.controller.keepClipboardEntry(item);
+                              if (ctx.mounted) Navigator.pop(ctx);
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('已永久保存到相册（不受上限与分享删除影响）'),
+                                  ),
+                                );
+                              }
+                            },
+                    ),
+                  ],
+                  IconButton(
+                    icon: Icon(Icons.copy_rounded, size: 19, color: c.textSecondary),
+                    tooltip: '复制图片',
+                    onPressed: () async {
+                      final ok = await widget.controller.copyImageToClipboard(
+                        path,
+                        existingUri: item.savedPath,
+                      );
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(
+                            content: Text(
+                              ok ? '已写入系统图片剪贴板' : '复制失败',
+                            ),
+                          ),
+                        );
+                      }
+                    },
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.delete_outline_rounded, size: 20, color: c.danger),
+                    tooltip: '删除截图',
+                    onPressed: () async {
+                      if (ctx.mounted) Navigator.pop(ctx);
+                      await widget.controller.deleteClipboardEntry(item);
+                      if (context.mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('已删除临时截图')),
+                        );
+                      }
+                    },
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}

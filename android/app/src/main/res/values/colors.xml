@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="notif_title">#141417</color>
+    <color name="notif_subtitle">#6B6B75</color>
+    <color name="notif_icon">#1C1C21</color>
+    <color name="notif_icon_save">#1D9A4B</color>
+    <color name="notif_icon_danger">#D9383A</color>
+    <color name="notif_btn_bg">#12000000</color>
+    <color name="notif_btn_save_bg">#161D9A4B</color>
+    <color name="notif_btn_danger_bg">#14D9383A</color>
+</resources>

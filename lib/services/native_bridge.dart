@@ -1,0 +1,497 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:flutter/services.dart';
+
+import '../models/device.dart';
+import '../models/transfer_record.dart';
+
+class SafDirectorySelection {
+  const SafDirectorySelection({
+    required this.treeUri,
+    required this.displayName,
+  });
+
+  final String treeUri;
+  final String displayName;
+}
+
+/// Bridges Flutter with our native Android Kotlin implementation in MainActivity:
+/// 1) Incoming Share Intents (ACTION_SEND / ACTION_SEND_MULTIPLE) from Gallery, WeChat, etc.
+/// 2) Android Storage Access Framework (SAF) directory selection & streaming writes without root.
+/// Gracefully degrades on non-Android platforms.
+class NativeBridge {
+  NativeBridge() {
+    _channel.setMethodCallHandler(_handleNativeCall);
+  }
+
+  static const MethodChannel _channel = MethodChannel('dev.linkdrop/native');
+
+  final StreamController<IncomingSharePayload> _shareController =
+      StreamController<IncomingSharePayload>.broadcast();
+  final StreamController<({String text, String sha256, int timestampMs})>
+      _quickClipController = StreamController.broadcast();
+  final StreamController<List<String>> _tempImagesRemovedController =
+      StreamController<List<String>>.broadcast();
+  final StreamController<({List<String> refs, String? mediaUri})>
+      _tempImageKeptController = StreamController.broadcast();
+
+  Stream<IncomingSharePayload> get onIncomingShare => _shareController.stream;
+  Stream<({String text, String sha256, int timestampMs})>
+      get onQuickClipboardPushed => _quickClipController.stream;
+  Stream<List<String>> get onTempImagesRemoved =>
+      _tempImagesRemovedController.stream;
+  Stream<({List<String> refs, String? mediaUri})> get onTempImageKept =>
+      _tempImageKeptController.stream;
+
+  Future<dynamic> _handleNativeCall(MethodCall call) async {
+    if (call.method == 'onShareReceived') {
+      final payload = _parsePayload(call.arguments);
+      if (payload != null && !payload.isEmpty) {
+        _shareController.add(payload);
+      }
+    } else if (call.method == 'onQuickClipboardPushed') {
+      final args = call.arguments;
+      if (args is Map) {
+        final text = args['text'] as String?;
+        final sha = args['sha256'] as String?;
+        final ts = (args['timestampMs'] as num?)?.toInt();
+        if (text != null && text.isNotEmpty && sha != null && ts != null) {
+          _quickClipController.add((text: text, sha256: sha, timestampMs: ts));
+        }
+      }
+    } else if (call.method == 'onTempImagesRemoved') {
+      final args = call.arguments;
+      if (args is Map) {
+        final raw = args['refs'];
+        if (raw is List) {
+          final refs = raw.whereType<String>().where((s) => s.isNotEmpty).toList();
+          if (refs.isNotEmpty) {
+            _tempImagesRemovedController.add(refs);
+          }
+        }
+      }
+    } else if (call.method == 'onTempImageKept') {
+      final args = call.arguments;
+      if (args is Map) {
+        final raw = args['refs'];
+        final mediaUri = args['mediaUri'] as String?;
+        if (raw is List) {
+          final refs = raw.whereType<String>().where((s) => s.isNotEmpty).toList();
+          if (refs.isNotEmpty) {
+            _tempImageKeptController.add((refs: refs, mediaUri: mediaUri));
+          }
+        }
+      }
+    }
+  }
+
+  /// Syncs paired clipboard targets to Android SharedPreferences so the
+  /// notification "推送剪贴板" action works instantaneously even if UI is closed.
+  Future<void> syncQuickPushConfig({
+    required String deviceId,
+    required String deviceName,
+    required List<PeerDevice> devices,
+  }) async {
+    if (!Platform.isAndroid) return;
+    try {
+      final targets = devices
+          .where((d) => d.permissions.sendClipboard)
+          .map(
+            (d) => {
+              'id': d.id,
+              'name': d.name,
+              'host': d.host,
+              'port': d.port,
+              'token': d.token,
+            },
+          )
+          .toList();
+      await _channel.invokeMethod<bool>('syncQuickPushConfig', {
+        'deviceId': deviceId,
+        'deviceName': deviceName,
+        'targetsJson': jsonEncode(targets),
+      });
+    } catch (_) {}
+  }
+
+  /// Checks if the app was cold-started via an Android Share Intent.
+  Future<IncomingSharePayload?> consumeInitialShare() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final raw = await _channel.invokeMethod<dynamic>('getInitialShare');
+      final payload = _parsePayload(raw);
+      return (payload != null && !payload.isEmpty) ? payload : null;
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Launches Android ACTION_OPEN_DOCUMENT_TREE and persists URI permission.
+  Future<SafDirectorySelection?> pickSafDirectory() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      final res =
+          await _channel.invokeMapMethod<String, dynamic>('pickSafDirectory');
+      if (res == null) return null;
+      final uri = res['treeUri'] as String?;
+      if (uri == null || uri.isEmpty) return null;
+      return SafDirectorySelection(
+        treeUri: uri,
+        displayName: (res['displayName'] as String?) ?? uri,
+      );
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Streams a staged temp file into the persisted Android SAF directory.
+  Future<String?> saveFileToSaf({
+    required String treeUri,
+    required String fileName,
+    required String mimeType,
+    required String sourcePath,
+  }) async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>('saveFileToSaf', {
+        'treeUri': treeUri,
+        'fileName': fileName,
+        'mimeType': mimeType,
+        'sourcePath': sourcePath,
+      });
+    } on MissingPluginException {
+      return null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Launches Android native ACTION_OPEN_DOCUMENT multi-file picker and stages
+  /// picked content:// URIs into local cache with original display names.
+  Future<List<SharedIncomingFile>> pickFilesNative() async {
+    if (!Platform.isAndroid) return const [];
+    try {
+      final raw = await _channel.invokeMethod<List<dynamic>>('pickFilesNative');
+      if (raw == null) return const [];
+      final out = <SharedIncomingFile>[];
+      for (final item in raw) {
+        if (item is Map) {
+          final path = item['path'] as String?;
+          final name = item['name'] as String?;
+          if (path != null && path.isNotEmpty) {
+            out.add(
+              SharedIncomingFile(
+                path: path,
+                name: (name != null && name.isNotEmpty) ? name : 'file',
+                size: (item['size'] as num?)?.toInt() ?? 0,
+                mimeType:
+                    (item['mimeType'] as String?) ?? 'application/octet-stream',
+              ),
+            );
+          }
+        }
+      }
+      return out;
+    } on MissingPluginException {
+      return const [];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Returns real Android device model (instead of Dart's "localhost" hostname).
+  Future<String?> getDeviceModel() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String>('getDeviceModel');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  /// Starts Android Foreground Service so background socket :53320 stays alive.
+  Future<bool> startKeepAlive({String? subtitle}) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('startKeepAlive', {
+            'subtitle': subtitle,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> stopKeepAlive() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('stopKeepAlive');
+    } catch (_) {}
+  }
+
+  Future<void> notifyEvent({
+    required String title,
+    required String body,
+  }) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('notifyEvent', {
+        'title': title,
+        'body': body,
+      });
+    } catch (_) {}
+  }
+
+  /// Syncs temporary screenshot retention limit & delete-after-share preference to native Android.
+  Future<({int pruned, int trackedCount})> syncImagePolicy({
+    required int maxTempImages,
+    required bool deleteAfterShare,
+  }) async {
+    if (!Platform.isAndroid) return (pruned: 0, trackedCount: 0);
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>(
+        'syncImagePolicy',
+        {
+          'maxTempImages': maxTempImages,
+          'deleteAfterShare': deleteAfterShare,
+        },
+      );
+      return (
+        pruned: (res?['pruned'] as num?)?.toInt() ?? 0,
+        trackedCount: (res?['trackedCount'] as num?)?.toInt() ?? 0,
+      );
+    } catch (_) {
+      return (pruned: 0, trackedCount: 0);
+    }
+  }
+
+  /// Promotes a temporary screenshot to permanently kept (exempt from retention limit & delete-after-share).
+  Future<({bool ok, String? mediaUri, int trackedCount})> keepTempImageNative({
+    String? mediaUri,
+    String? imagePath,
+    String? fileName,
+    String mimeType = 'image/png',
+  }) async {
+    if (!Platform.isAndroid) {
+      return (ok: false, mediaUri: null, trackedCount: 0);
+    }
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>(
+        'keepTempImageNative',
+        {
+          'mediaUri': mediaUri,
+          'imagePath': imagePath,
+          'fileName': fileName,
+          'mimeType': mimeType,
+        },
+      );
+      return (
+        ok: res?['ok'] == true,
+        mediaUri: res?['mediaUri'] as String?,
+        trackedCount: (res?['trackedCount'] as num?)?.toInt() ?? 0,
+      );
+    } catch (_) {
+      return (ok: false, mediaUri: null, trackedCount: 0);
+    }
+  }
+
+  /// Deletes a single temporary screenshot from Android MediaStore Gallery & local cache.
+  Future<bool> deleteTempImageNative({
+    String? mediaUri,
+    String? imagePath,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('deleteTempImageNative', {
+            'mediaUri': mediaUri,
+            'imagePath': imagePath,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Deletes all LinkDrop-managed temporary screenshots from Android Gallery.
+  Future<int> clearAllTempImagesNative() async {
+    if (!Platform.isAndroid) return 0;
+    try {
+      return await _channel.invokeMethod<int>('clearAllTempImagesNative') ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Returns how many LinkDrop temporary screenshots are currently tracked in Gallery.
+  Future<int> getTempImageCountNative() async {
+    if (!Platform.isAndroid) return 0;
+    try {
+      return await _channel.invokeMethod<int>('getTempImageCountNative') ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  /// Shows a custom pill-style floating notification on Android with right-aligned
+  /// Share Arrow and Delete icon buttons.
+  Future<void> notifyImageEvent({
+    required String title,
+    required String body,
+    required String imagePath,
+    String? shareUri,
+    String? fileName,
+    String mimeType = 'image/png',
+    bool deleteAfterShare = true,
+  }) async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('notifyImageEvent', {
+        'title': title,
+        'body': body,
+        'imagePath': imagePath,
+        'shareUri': shareUri,
+        'fileName': fileName,
+        'mimeType': mimeType,
+        'deleteAfterShare': deleteAfterShare,
+      });
+    } catch (_) {}
+  }
+
+  Future<bool> setClipboardNative(String text) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('setClipboardNative', {
+            'text': text,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Inserts a received screenshot/image directly into Android MediaStore
+  /// (`Pictures/LinkDrop`) so it appears instantly in Gallery & WeChat's
+  /// "你可能要发送的图片" bubble, and optionally writes the public MediaStore URI
+  /// into Android's system ClipboardManager.
+  Future<({bool ok, String? mediaUri, bool savedToGallery})>
+      saveImageToGalleryAndClipboardNative({
+    required String sourcePath,
+    required String fileName,
+    String mimeType = 'image/png',
+    bool writeClipboard = true,
+  }) async {
+    if (!Platform.isAndroid) {
+      return (ok: false, mediaUri: null, savedToGallery: false);
+    }
+    try {
+      final res = await _channel.invokeMapMethod<String, dynamic>(
+        'saveImageToGalleryAndClipboardNative',
+        {
+          'sourcePath': sourcePath,
+          'fileName': fileName,
+          'mimeType': mimeType,
+          'writeClipboard': writeClipboard,
+        },
+      );
+      if (res == null) {
+        return (ok: false, mediaUri: null, savedToGallery: false);
+      }
+      return (
+        ok: res['ok'] == true,
+        mediaUri: res['mediaUri'] as String?,
+        savedToGallery: res['savedToGallery'] == true,
+      );
+    } catch (_) {
+      return (ok: false, mediaUri: null, savedToGallery: false);
+    }
+  }
+
+  /// Copies a received image file (or existing MediaStore content:// URI) into Android's
+  /// system clipboard so apps/keyboards that support rich image paste can paste it directly.
+  Future<bool> setClipboardImageNative(
+    String sourcePath, {
+    String? existingUri,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('setClipboardImageNative', {
+            'sourcePath': sourcePath,
+            'existingUri': existingUri,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Opens Android's native Share Sheet (`ACTION_SEND`) for a received image or file.
+  /// When [deleteAfterShare] is true for images, automatically deletes the temporary
+  /// Gallery entry once the user picks a target app.
+  Future<bool> shareFileNative({
+    String? sourcePath,
+    String? existingUri,
+    String mimeType = '*/*',
+    bool deleteAfterShare = false,
+  }) async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('shareFileNative', {
+            'sourcePath': sourcePath,
+            'existingUri': existingUri,
+            'mimeType': mimeType,
+            'deleteAfterShare': deleteAfterShare,
+          }) ??
+          false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Returns user to the previous app (e.g., WeChat / Gallery) after Quick Share.
+  Future<void> closeToPreviousApp() async {
+    if (!Platform.isAndroid) return;
+    try {
+      await _channel.invokeMethod<void>('closeToPreviousApp');
+    } catch (_) {}
+  }
+
+  IncomingSharePayload? _parsePayload(dynamic raw) {
+    if (raw is! Map) return null;
+    final text = raw['text'] as String?;
+    final rawFiles = raw['files'] as List?;
+    final files = <SharedIncomingFile>[];
+    if (rawFiles != null) {
+      for (final item in rawFiles) {
+        if (item is Map) {
+          final path = item['path'] as String?;
+          final name = item['name'] as String?;
+          if (path != null && path.isNotEmpty) {
+            files.add(
+              SharedIncomingFile(
+                path: path,
+                name: (name != null && name.isNotEmpty) ? name : 'shared_file',
+                size: (item['size'] as num?)?.toInt() ?? 0,
+                mimeType:
+                    (item['mimeType'] as String?) ?? 'application/octet-stream',
+              ),
+            );
+          }
+        }
+      }
+    }
+    return IncomingSharePayload(files: files, sharedText: text);
+  }
+
+  void dispose() {
+    _shareController.close();
+    _quickClipController.close();
+    _tempImagesRemovedController.close();
+    _tempImageKeptController.close();
+  }
+}

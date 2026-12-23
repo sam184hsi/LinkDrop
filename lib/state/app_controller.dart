@@ -1,0 +1,1355 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter/foundation.dart';
+import 'package:path/path.dart' as p;
+
+import '../models/clipboard_item.dart';
+import '../models/device.dart';
+import '../models/transfer_record.dart';
+import '../services/clipboard_sync_service.dart';
+import '../services/linkdrop_client.dart';
+import '../services/linkdrop_server.dart';
+import '../services/native_bridge.dart';
+import '../services/rich_clipboard_service.dart';
+import '../services/storage_service.dart';
+import '../services/tailscale_discovery.dart';
+
+class ClipboardPushReport {
+  const ClipboardPushReport({
+    this.clipboardEmpty = false,
+    this.targetCount = 0,
+    this.okCount = 0,
+    this.failCount = 0,
+    this.lastError,
+    this.kindLabel,
+  });
+
+  final bool clipboardEmpty;
+  final int targetCount;
+  final int okCount;
+  final int failCount;
+  final String? lastError;
+  final String? kindLabel;
+}
+
+class AppController extends ChangeNotifier {
+  AppController({
+    StorageService? storage,
+    LinkDropClient? client,
+    NativeBridge? nativeBridge,
+  })  : _storage = storage ?? StorageService(),
+        _client = client ?? LinkDropClient(),
+        _nativeBridge = nativeBridge ?? NativeBridge();
+
+  static const int maxAutoClipFileBytes = 50 * 1024 * 1024; // 50 MB
+
+  final StorageService _storage;
+  final LinkDropClient _client;
+  final NativeBridge _nativeBridge;
+  final RichClipboardService _richClipboard = RichClipboardService();
+
+  LinkDropServer? _server;
+  ClipboardSyncService? _clipboardSync;
+  StreamSubscription<IncomingSharePayload>? _shareSub;
+  StreamSubscription<({String text, String sha256, int timestampMs})>?
+      _quickClipSub;
+  StreamSubscription<List<String>>? _tempImagesRemovedSub;
+  StreamSubscription<({List<String> refs, String? mediaUri})>?
+      _tempImageKeptSub;
+  Timer? _probeTimer;
+  Timer? _desktopClipTimer;
+  bool _desktopClipPolling = false;
+  bool _writingDesktopClip = false;
+  String? _lastDesktopClipSig;
+  final Set<String> _appliedRichSignatures = {};
+  int _trackedTempImageCount = 0;
+
+  int get trackedTempImageCount => _trackedTempImageCount;
+
+  bool get _useDesktopRichClipboard =>
+      (Platform.isLinux || Platform.isWindows || Platform.isMacOS) &&
+      _richClipboard.isSupported;
+
+  String get richClipboardBackend => _richClipboard.backendName;
+
+  bool _initialized = false;
+  AppSettings? _settings;
+  List<String> _localIps = const [];
+  List<PeerDevice> _devices = const [];
+  final List<TransferRecord> _transfers = [];
+  final List<ClipboardEntry> _clipboardHistory = [];
+  IncomingSharePayload? _pendingShare;
+  String? _serverError;
+  bool _probing = false;
+
+  bool get initialized => _initialized;
+  AppSettings get settings => _settings!;
+  List<String> get localIps => _localIps;
+  List<PeerDevice> get devices => List.unmodifiable(_devices);
+  List<TransferRecord> get transfers => List.unmodifiable(_transfers);
+  List<ClipboardEntry> get clipboardHistory =>
+      List.unmodifiable(_clipboardHistory);
+  IncomingSharePayload? get pendingShare => _pendingShare;
+  bool get serverRunning => _server?.isRunning ?? false;
+  int? get boundPort => _server?.boundPort;
+  String? get serverError => _serverError;
+  bool get probing => _probing;
+  NativeBridge get nativeBridge => _nativeBridge;
+
+  String get preferredLocalIp =>
+      _localIps.isNotEmpty ? _localIps.first : '127.0.0.1';
+
+  String get myPairingUri {
+    final s = settings;
+    return PeerDevice.buildPairingUri(
+      id: s.deviceId,
+      name: s.deviceName,
+      host: preferredLocalIp,
+      port: boundPort ?? s.port,
+      token: s.token,
+      platform: StorageService.currentPlatform(),
+    );
+  }
+
+  Future<void> initialize() async {
+    if (_initialized) return;
+    _settings = await _storage.loadSettings();
+    if (Platform.isAndroid &&
+        (_settings!.deviceName.toLowerCase() == 'localhost' ||
+            _settings!.deviceName == 'Android Device')) {
+      final model = await _nativeBridge.getDeviceModel();
+      if (model != null && model.isNotEmpty) {
+        _settings = _settings!.copyWith(deviceName: model);
+        await _storage.saveSettings(_settings!);
+      }
+    }
+    _devices = await _storage.loadDevices();
+    _localIps = await TailscaleDiscovery.detectLocalIps();
+
+    _server = LinkDropServer(
+      configProvider: () {
+        final s = settings;
+        return LinkDropServerConfig(
+          deviceId: s.deviceId,
+          deviceName: s.deviceName,
+          platform: StorageService.currentPlatform(),
+          token: s.token,
+          saveDirectory: s.saveDirectory,
+          port: s.port,
+          globalAcceptFiles: s.globalAcceptFiles,
+          globalAcceptClipboard: s.globalAcceptClipboard,
+        );
+      },
+      permissionLookup: _lookupPermissions,
+      onFileProgress: _handleIncomingFileProgress,
+      onFileCompleted: _handleIncomingFileCompleted,
+      onClipboardReceived: _handleIncomingClipboard,
+      onPeerPaired: _handleIncomingPair,
+      filePersistHook: Platform.isAndroid ? _androidSafPersistHook : null,
+    );
+
+    await restartServer();
+    if (Platform.isAndroid && settings.keepAliveInBackground) {
+      unawaited(
+        _nativeBridge.startKeepAlive(
+          subtitle: '监听 $preferredLocalIp:${boundPort ?? settings.port}',
+        ),
+      );
+    }
+
+    _clipboardSync = ClipboardSyncService(
+      onLocalClipboardChanged: _handleLocalClipboardChanged,
+    );
+    if (settings.autoMonitorClipboard) {
+      if (_useDesktopRichClipboard) {
+        unawaited(_startDesktopClipboardMonitor());
+      } else {
+        _clipboardSync!.start();
+      }
+    }
+
+    _shareSub = _nativeBridge.onIncomingShare.listen((payload) {
+      _pendingShare = payload;
+      notifyListeners();
+      refreshAllDevices();
+    });
+    _quickClipSub = _nativeBridge.onQuickClipboardPushed.listen((ev) {
+      _addClipboardHistory(
+        ClipboardEntry(
+          id: 'clip-${ev.timestampMs}-quick',
+          originDeviceId: settings.deviceId,
+          originDeviceName: settings.deviceName,
+          text: ev.text,
+          sha256Hex: ev.sha256,
+          timestampMs: ev.timestampMs,
+          isIncoming: false,
+        ),
+      );
+    });
+    _tempImagesRemovedSub = _nativeBridge.onTempImagesRemoved.listen((refs) {
+      final refSet = refs.toSet();
+      final before = _clipboardHistory.length;
+      _clipboardHistory.removeWhere(
+        (e) =>
+            (e.savedPath != null && refSet.contains(e.savedPath)) ||
+            (e.localImagePath != null && refSet.contains(e.localImagePath)),
+      );
+      unawaited(_refreshTempImageCount());
+      if (_clipboardHistory.length != before) {
+        notifyListeners();
+      }
+    });
+    _tempImageKeptSub = _nativeBridge.onTempImageKept.listen((ev) {
+      final refSet = ev.refs.toSet();
+      var changed = false;
+      for (var i = 0; i < _clipboardHistory.length; i++) {
+        final e = _clipboardHistory[i];
+        if ((e.savedPath != null && refSet.contains(e.savedPath)) ||
+            (e.localImagePath != null && refSet.contains(e.localImagePath))) {
+          _clipboardHistory[i] = e.copyWith(
+            isKept: true,
+            savedPath: ev.mediaUri ?? e.savedPath,
+          );
+          changed = true;
+        }
+      }
+      unawaited(_refreshTempImageCount());
+      if (changed) notifyListeners();
+    });
+    unawaited(_syncNativeQuickPush());
+    unawaited(_syncNativeImagePolicy());
+
+    final initialShare = await _nativeBridge.consumeInitialShare();
+    if (initialShare != null && !initialShare.isEmpty) {
+      _pendingShare = initialShare;
+    }
+
+    _initialized = true;
+    notifyListeners();
+
+    unawaited(refreshAllDevices());
+    _probeTimer = Timer.periodic(
+      const Duration(seconds: 25),
+      (_) => unawaited(refreshAllDevices()),
+    );
+  }
+
+  Future<String?> _androidSafPersistHook({
+    required String tempFilePath,
+    required String fileName,
+    required String mimeType,
+    required String clipKind,
+  }) async {
+    final treeUri = _settings?.safTreeUri;
+    final isImage = mimeType.toLowerCase().startsWith('image/') ||
+        clipKind == 'clipboard_image';
+    if (clipKind == 'clipboard_image' ||
+        (isImage && (treeUri == null || treeUri.isEmpty))) {
+      final res = await _nativeBridge.saveImageToGalleryAndClipboardNative(
+        sourcePath: tempFilePath,
+        fileName: fileName,
+        mimeType: mimeType.toLowerCase().startsWith('image/')
+            ? mimeType
+            : 'image/png',
+        writeClipboard: false,
+      );
+      if (res.mediaUri != null && res.mediaUri!.isNotEmpty) {
+        return res.mediaUri;
+      }
+    }
+    if (treeUri == null || treeUri.isEmpty) return null;
+    return _nativeBridge.saveFileToSaf(
+      treeUri: treeUri,
+      fileName: fileName,
+      mimeType: mimeType,
+      sourcePath: tempFilePath,
+    );
+  }
+
+  DevicePermissions _lookupPermissions(String senderId) {
+    if (senderId.isEmpty) {
+      return const DevicePermissions(
+        allowReceiveFiles: true,
+        autoAcceptFiles: true,
+        sendClipboard: false,
+        receiveClipboard: true,
+      );
+    }
+    for (final d in _devices) {
+      if (d.id == senderId) return d.permissions;
+    }
+    // Authorized by token, unknown device ID -> allow files & clipboard per global settings.
+    return const DevicePermissions(
+      allowReceiveFiles: true,
+      autoAcceptFiles: true,
+      sendClipboard: false,
+      receiveClipboard: true,
+    );
+  }
+
+  Future<void> restartServer() async {
+    _serverError = null;
+    try {
+      await _server?.start(port: settings.port);
+    } catch (e) {
+      _serverError = e.toString();
+    }
+    notifyListeners();
+  }
+
+  Future<void> refreshLocalIps() async {
+    _localIps = await TailscaleDiscovery.detectLocalIps();
+    notifyListeners();
+  }
+
+  Future<void> refreshAllDevices() async {
+    if (_probing || _devices.isEmpty) return;
+    _probing = true;
+    notifyListeners();
+    try {
+      final updated = await Future.wait(
+        _devices.map((d) async {
+          final res = await _client.probe(d);
+          if (res.online) {
+            final remoteId = res.remoteInfo?['deviceId'] as String?;
+            final remotePlatform = res.remoteInfo?['platform'] as String?;
+            return d.copyWith(
+              id: (remoteId != null && remoteId.isNotEmpty) ? remoteId : d.id,
+              platform: d.platform == DevicePlatform.unknown &&
+                      remotePlatform != null
+                  ? DevicePlatform.fromString(remotePlatform)
+                  : d.platform,
+              isOnline: true,
+              latencyMs: res.latencyMs,
+              lastSeenMs: DateTime.now().millisecondsSinceEpoch,
+            );
+          }
+          return d.copyWith(isOnline: false, clearLatency: true);
+        }),
+      );
+      _devices = _sortDevices(updated);
+      await _storage.saveDevices(_devices);
+    } finally {
+      _probing = false;
+      notifyListeners();
+    }
+  }
+
+  List<PeerDevice> _sortDevices(List<PeerDevice> list) {
+    final copy = [...list];
+    copy.sort((a, b) {
+      if (a.isFavorite != b.isFavorite) return a.isFavorite ? -1 : 1;
+      if (a.isOnline != b.isOnline) return a.isOnline ? -1 : 1;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return copy;
+  }
+
+  Future<void> _handleIncomingPair(PeerDevice peer) async {
+    await addOrUpdateDevice(peer, notifyRemote: false);
+  }
+
+  Future<void> onAppResumed() async {
+    if (!_initialized) return;
+    await refreshLocalIps();
+    if (settings.autoMonitorClipboard) {
+      if (_useDesktopRichClipboard) {
+        unawaited(_pollDesktopClipboard());
+      } else {
+        await _clipboardSync?.pollNow();
+      }
+    }
+    unawaited(refreshAllDevices());
+  }
+
+  Future<void> addOrUpdateDevice(
+    PeerDevice device, {
+    bool notifyRemote = true,
+  }) async {
+    final idx = _devices.indexWhere(
+      (d) =>
+          (device.id.isNotEmpty && d.id == device.id) ||
+          (d.host == device.host && d.port == device.port),
+    );
+    final normalized = device.copyWith(
+      id: device.id.isNotEmpty ? device.id : 'peer-${device.host}-${device.port}',
+      isTailscale: PeerDevice.isTailscaleIp(device.host),
+    );
+    final next = [..._devices];
+    if (idx >= 0) {
+      next[idx] = normalized;
+    } else {
+      next.add(normalized);
+    }
+    _devices = _sortDevices(next);
+    await _storage.saveDevices(_devices);
+    unawaited(_syncNativeQuickPush());
+    notifyListeners();
+    if (notifyRemote) {
+      unawaited(pairBackToDevice(normalized));
+    }
+    unawaited(refreshAllDevices());
+  }
+
+  Future<({bool ok, String? error})> pairBackToDevice(PeerDevice target) async {
+    await refreshLocalIps();
+    if (preferredLocalIp == '127.0.0.1') {
+      return (ok: false, error: 'No non-loopback local IP found');
+    }
+    return _client.pairWith(
+      target: target,
+      selfId: settings.deviceId,
+      selfName: settings.deviceName,
+      selfHost: preferredLocalIp,
+      selfPort: boundPort ?? settings.port,
+      selfToken: settings.token,
+      selfPlatform: StorageService.currentPlatform(),
+    );
+  }
+
+  Future<void> _syncNativeQuickPush() {
+    if (_settings == null) return Future.value();
+    return _nativeBridge.syncQuickPushConfig(
+      deviceId: settings.deviceId,
+      deviceName: settings.deviceName,
+      devices: _devices,
+    );
+  }
+
+  Future<void> removeDevice(String id) async {
+    _devices = _devices.where((d) => d.id != id).toList();
+    await _storage.saveDevices(_devices);
+    unawaited(_syncNativeQuickPush());
+    notifyListeners();
+  }
+
+  Future<void> updateDevicePermissions(
+    String id,
+    DevicePermissions permissions,
+  ) async {
+    _devices = _devices
+        .map((d) => d.id == id ? d.copyWith(permissions: permissions) : d)
+        .toList();
+    await _storage.saveDevices(_devices);
+    unawaited(_syncNativeQuickPush());
+    notifyListeners();
+  }
+
+  Future<void> toggleFavorite(String id) async {
+    _devices = _sortDevices(
+      _devices
+          .map((d) => d.id == id ? d.copyWith(isFavorite: !d.isFavorite) : d)
+          .toList(),
+    );
+    await _storage.saveDevices(_devices);
+    notifyListeners();
+  }
+
+  Future<List<TailscalePeerCandidate>> discoverTailscalePeers() {
+    return TailscaleDiscovery.discoverDesktopPeers();
+  }
+
+  Future<void> updateSettings(
+    AppSettings next, {
+    bool shouldRestartServer = false,
+  }) async {
+    _settings = next;
+    await _storage.saveSettings(next);
+    unawaited(_syncNativeQuickPush());
+    if (next.autoMonitorClipboard) {
+      if (_useDesktopRichClipboard) {
+        unawaited(_startDesktopClipboardMonitor());
+      } else {
+        _clipboardSync?.start();
+      }
+    } else {
+      _stopDesktopClipboardMonitor();
+      _clipboardSync?.stop();
+    }
+    if (Platform.isAndroid) {
+      unawaited(_syncNativeImagePolicy());
+      if (next.keepAliveInBackground) {
+        unawaited(
+          _nativeBridge.startKeepAlive(
+            subtitle: '监听 $preferredLocalIp:${boundPort ?? next.port}',
+          ),
+        );
+      } else {
+        unawaited(_nativeBridge.stopKeepAlive());
+      }
+    }
+    if (shouldRestartServer) {
+      await restartServer();
+    } else {
+      notifyListeners();
+    }
+  }
+
+  Future<SafDirectorySelection?> pickAndroidSafDirectory() async {
+    final selected = await _nativeBridge.pickSafDirectory();
+    if (selected != null) {
+      await updateSettings(
+        settings.copyWith(
+          safTreeUri: selected.treeUri,
+          safDisplayName: selected.displayName,
+        ),
+      );
+    }
+    return selected;
+  }
+
+  Future<FileUploadResult> sendFileToDevice({
+    required PeerDevice target,
+    required String filePath,
+    required String fileName,
+    String mimeType = 'application/octet-stream',
+  }) async {
+    final file = File(filePath);
+    final totalBytes = await file.exists() ? await file.length() : 0;
+    final transferId =
+        'tx-${DateTime.now().microsecondsSinceEpoch}-${fileName.hashCode.abs()}';
+
+    _upsertTransfer(
+      TransferRecord(
+        id: transferId,
+        fileName: fileName,
+        peerName: target.name,
+        direction: TransferDirection.sending,
+        totalBytes: totalBytes,
+        status: TransferStatus.transferring,
+        createdAtMs: DateTime.now().millisecondsSinceEpoch,
+      ),
+    );
+
+    final result = await _client.sendFile(
+      target: target,
+      senderId: settings.deviceId,
+      senderName: settings.deviceName,
+      filePath: filePath,
+      fileName: fileName,
+      mimeType: mimeType,
+      onProgress: (sent, total) {
+        _updateTransfer(
+          transferId,
+          transferredBytes: sent,
+          status: TransferStatus.transferring,
+        );
+      },
+    );
+
+    _updateTransfer(
+      transferId,
+      transferredBytes: result.ok ? totalBytes : null,
+      status: result.ok ? TransferStatus.completed : TransferStatus.failed,
+      savedPath: result.savedPath,
+      errorMessage: result.error,
+    );
+    return result;
+  }
+
+  Future<({int succeeded, int failed, String? lastError})> sendSharePayloadTo(
+    PeerDevice target,
+    IncomingSharePayload payload,
+  ) async {
+    var succeeded = 0;
+    var failed = 0;
+    String? lastError;
+
+    if (payload.hasText) {
+      final res = await pushTextToDevice(target, payload.sharedText!);
+      if (res.ok) {
+        succeeded++;
+      } else {
+        failed++;
+        lastError = res.error;
+      }
+    }
+
+    for (final file in payload.files) {
+      final res = await sendFileToDevice(
+        target: target,
+        filePath: file.path,
+        fileName: file.name,
+        mimeType: file.mimeType,
+      );
+      if (res.ok) {
+        succeeded++;
+      } else {
+        failed++;
+        lastError = res.error;
+      }
+    }
+    return (succeeded: succeeded, failed: failed, lastError: lastError);
+  }
+
+  void clearPendingShare() {
+    _pendingShare = null;
+    notifyListeners();
+  }
+
+  Future<({bool ok, String? error})> pushTextToDevice(
+    PeerDevice target,
+    String text,
+  ) async {
+    final entry = ClipboardEntry.create(
+      originDeviceId: settings.deviceId,
+      originDeviceName: settings.deviceName,
+      text: text,
+      isIncoming: false,
+    );
+    final res = await _client.sendClipboard(target: target, entry: entry);
+    if (res.ok) {
+      _addClipboardHistory(entry);
+    }
+    return res;
+  }
+
+  Future<ClipboardPushReport> pushCurrentClipboardNow() async {
+    if (_useDesktopRichClipboard) {
+      final snap = await _richClipboard.readSnapshot();
+      if (snap.kind == RichClipboardKind.empty) {
+        return const ClipboardPushReport(clipboardEmpty: true);
+      }
+      _lastDesktopClipSig = snap.signature;
+      return _broadcastRichSnapshot(snap);
+    }
+    final text = await _clipboardSync?.readCurrentText();
+    if (text == null || text.isEmpty) {
+      return const ClipboardPushReport(clipboardEmpty: true);
+    }
+    return pushManualClipboardText(text);
+  }
+
+  Future<ClipboardPushReport> pushManualClipboardText(String text) async {
+    if (text.isEmpty) {
+      return const ClipboardPushReport(clipboardEmpty: true);
+    }
+    final entry = ClipboardEntry.create(
+      originDeviceId: settings.deviceId,
+      originDeviceName: settings.deviceName,
+      text: text,
+      isIncoming: false,
+    );
+    return _broadcastClipboard(entry);
+  }
+
+  Future<bool> copyImageToClipboard(String path, {String? existingUri}) async {
+    if (Platform.isAndroid) {
+      return _nativeBridge.setClipboardImageNative(
+        path,
+        existingUri: existingUri,
+      );
+    }
+    if (!await File(path).exists()) return false;
+    if (_useDesktopRichClipboard) {
+      return _applyDesktopImageClipboard(path, null);
+    }
+    return false;
+  }
+
+  Future<void> _syncNativeImagePolicy() async {
+    if (!Platform.isAndroid || _settings == null) return;
+    final res = await _nativeBridge.syncImagePolicy(
+      maxTempImages: settings.maxTempImages,
+      deleteAfterShare: settings.deleteImageAfterShare,
+    );
+    _trackedTempImageCount = res.trackedCount;
+    notifyListeners();
+  }
+
+  Future<void> _refreshTempImageCount() async {
+    if (!Platform.isAndroid) return;
+    _trackedTempImageCount = await _nativeBridge.getTempImageCountNative();
+    notifyListeners();
+  }
+
+  Future<bool> shareClipboardEntry(ClipboardEntry item) async {
+    if (!Platform.isAndroid) return false;
+    final existingUri = (item.savedPath != null &&
+            item.savedPath!.startsWith('content://'))
+        ? item.savedPath
+        : null;
+    final sourcePath = item.isImage ? item.localImagePath : item.savedPath;
+    final mime = item.isImage
+        ? item.contentType
+        : _guessMimeType(item.fileName ?? item.savedPath ?? '');
+    return _nativeBridge.shareFileNative(
+      sourcePath: sourcePath,
+      existingUri: existingUri,
+      mimeType: mime,
+      deleteAfterShare:
+          item.isImage && !item.isKept && settings.deleteImageAfterShare,
+    );
+  }
+
+  Future<bool> keepClipboardEntry(ClipboardEntry item) async {
+    if (!Platform.isAndroid || !item.isImage) return false;
+    final res = await _nativeBridge.keepTempImageNative(
+      mediaUri: item.savedPath,
+      imagePath: item.localImagePath,
+      fileName: item.fileName,
+      mimeType: item.contentType,
+    );
+    _trackedTempImageCount = res.trackedCount;
+    final idx = _clipboardHistory.indexWhere((e) => e.id == item.id);
+    if (idx >= 0) {
+      _clipboardHistory[idx] = _clipboardHistory[idx].copyWith(
+        isKept: true,
+        savedPath: res.mediaUri ?? _clipboardHistory[idx].savedPath,
+      );
+    }
+    notifyListeners();
+    return res.ok;
+  }
+
+  Future<bool> deleteClipboardEntry(ClipboardEntry item) async {
+    if (Platform.isAndroid && item.isImage) {
+      await _nativeBridge.deleteTempImageNative(
+        mediaUri: item.savedPath,
+        imagePath: item.localImagePath,
+      );
+    } else if (item.localImagePath != null) {
+      try {
+        final f = File(item.localImagePath!);
+        if (await f.exists()) await f.delete();
+      } catch (_) {}
+    }
+    _clipboardHistory.removeWhere((e) => e.id == item.id);
+    unawaited(_refreshTempImageCount());
+    notifyListeners();
+    return true;
+  }
+
+  Future<int> clearAllTempImages() async {
+    if (!Platform.isAndroid) return 0;
+    final count = await _nativeBridge.clearAllTempImagesNative();
+    _trackedTempImageCount = 0;
+    notifyListeners();
+    return count;
+  }
+
+  Future<bool> copyFilesToClipboard(List<String> paths) async {
+    if (_useDesktopRichClipboard) {
+      return _applyDesktopFilesClipboard(paths);
+    }
+    return false;
+  }
+
+  Future<void> _startDesktopClipboardMonitor() async {
+    if (_desktopClipTimer != null) return;
+    // Seed current signature so startup doesn't re-broadcast stale clipboard content.
+    try {
+      final snap = await _richClipboard.readSnapshot();
+      if (snap.signature.isNotEmpty) {
+        _lastDesktopClipSig = snap.signature;
+      }
+    } catch (_) {}
+    _desktopClipTimer = Timer.periodic(
+      const Duration(milliseconds: 1400),
+      (_) => unawaited(_pollDesktopClipboard()),
+    );
+  }
+
+  void _stopDesktopClipboardMonitor() {
+    _desktopClipTimer?.cancel();
+    _desktopClipTimer = null;
+  }
+
+  Future<void> _pollDesktopClipboard() async {
+    if (_desktopClipPolling || _writingDesktopClip || !settings.autoMonitorClipboard) {
+      return;
+    }
+    if (_devices.where((d) => d.permissions.sendClipboard).isEmpty) return;
+    _desktopClipPolling = true;
+    try {
+      final snap = await _richClipboard.readSnapshot();
+      if (snap.kind == RichClipboardKind.empty || snap.signature.isEmpty) {
+        return;
+      }
+      if (snap.signature == _lastDesktopClipSig) return;
+      _lastDesktopClipSig = snap.signature;
+      if (_appliedRichSignatures.remove(snap.signature)) return;
+      await _broadcastRichSnapshot(snap);
+    } finally {
+      _desktopClipPolling = false;
+    }
+  }
+
+  Future<ClipboardPushReport> _broadcastRichSnapshot(
+    RichClipboardSnapshot snap,
+  ) async {
+    if (snap.kind == RichClipboardKind.text &&
+        snap.text != null &&
+        snap.text!.isNotEmpty) {
+      if (snap.text!.length > 256 * 1024) {
+        return const ClipboardPushReport(clipboardEmpty: true);
+      }
+      final entry = ClipboardEntry(
+        id: 'clip-${DateTime.now().millisecondsSinceEpoch}',
+        originDeviceId: settings.deviceId,
+        originDeviceName: settings.deviceName,
+        text: snap.text!,
+        sha256Hex: snap.signature,
+        timestampMs: DateTime.now().millisecondsSinceEpoch,
+        isIncoming: false,
+      );
+      return _broadcastClipboard(entry);
+    }
+
+    final targets =
+        _devices.where((d) => d.permissions.sendClipboard).toList();
+    if (targets.isEmpty) {
+      return const ClipboardPushReport(targetCount: 0);
+    }
+
+    if (snap.kind == RichClipboardKind.image && snap.imagePath != null) {
+      final src = File(snap.imagePath!);
+      if (!await src.exists()) {
+        return const ClipboardPushReport(clipboardEmpty: true);
+      }
+      final ext = snap.imageMimeType.contains('jpeg')
+          ? '.jpg'
+          : (snap.imageMimeType.contains('webp') ? '.webp' : '.png');
+      final ts = DateTime.now().millisecondsSinceEpoch;
+      final fileName = 'screenshot_$ts$ext';
+      String previewPath = src.path;
+      try {
+        final previewDir = Directory(
+          p.join(Directory.systemTemp.path, 'linkdrop_img_previews'),
+        );
+        final copied =
+            await LinkDropServer.allocateUniqueFile(previewDir, fileName);
+        await src.copy(copied.path);
+        previewPath = copied.path;
+      } catch (_) {}
+
+      var okCount = 0;
+      var failCount = 0;
+      String? lastError;
+      await Future.wait(
+        targets.map((target) async {
+          final res = await _client.sendFile(
+            target: target,
+            senderId: settings.deviceId,
+            senderName: settings.deviceName,
+            filePath: previewPath,
+            fileName: fileName,
+            mimeType: snap.imageMimeType,
+            clipKind: 'clipboard_image',
+          );
+          if (res.ok) {
+            okCount++;
+          } else {
+            failCount++;
+            lastError = '${target.name}: ${res.error ?? "失败"}';
+          }
+        }),
+      );
+      if (okCount > 0) {
+        _addClipboardHistory(
+          ClipboardEntry(
+            id: 'clip-img-$ts',
+            originDeviceId: settings.deviceId,
+            originDeviceName: settings.deviceName,
+            contentType: snap.imageMimeType,
+            text: '[图片] $fileName',
+            sha256Hex: snap.signature,
+            timestampMs: ts,
+            isIncoming: false,
+            localImagePath: previewPath,
+            fileName: fileName,
+            savedPath: previewPath,
+          ),
+        );
+      }
+      return ClipboardPushReport(
+        targetCount: targets.length,
+        okCount: okCount,
+        failCount: failCount,
+        lastError: lastError,
+        kindLabel: '截图/图片',
+      );
+    }
+
+    if (snap.kind == RichClipboardKind.files && snap.filePaths.isNotEmpty) {
+      final allowed = <File>[];
+      for (final fp in snap.filePaths) {
+        final f = File(fp);
+        if (!await f.exists()) continue;
+        final len = await f.length();
+        if (len > 0 && len <= maxAutoClipFileBytes) {
+          allowed.add(f);
+        }
+      }
+      if (allowed.isEmpty) {
+        return const ClipboardPushReport(
+          targetCount: 0,
+          lastError: '复制的文件超过 50 MB 自动同步上限，请在「传输」页发送',
+        );
+      }
+      var okCount = 0;
+      var failCount = 0;
+      String? lastError;
+      for (final file in allowed) {
+        final fileName = p.basename(file.path);
+        final mime = _guessMimeType(file.path);
+        var sentAny = false;
+        await Future.wait(
+          targets.map((target) async {
+            final res = await _client.sendFile(
+              target: target,
+              senderId: settings.deviceId,
+              senderName: settings.deviceName,
+              filePath: file.path,
+              fileName: fileName,
+              mimeType: mime,
+              clipKind: 'clipboard_file',
+            );
+            if (res.ok) {
+              okCount++;
+              sentAny = true;
+            } else {
+              failCount++;
+              lastError = '${target.name}: ${res.error ?? "失败"}';
+            }
+          }),
+        );
+        if (sentAny) {
+          final ts = DateTime.now().millisecondsSinceEpoch;
+          _addClipboardHistory(
+            ClipboardEntry(
+              id: 'clip-file-$ts-${fileName.hashCode.abs()}',
+              originDeviceId: settings.deviceId,
+              originDeviceName: settings.deviceName,
+              contentType: 'application/x-linkdrop-file',
+              text: '[文件] $fileName',
+              sha256Hex: ClipboardEntry.computeHash('${snap.signature}:$fileName'),
+              timestampMs: ts,
+              isIncoming: false,
+              fileName: fileName,
+              savedPath: file.path,
+            ),
+          );
+        }
+      }
+      return ClipboardPushReport(
+        targetCount: targets.length,
+        okCount: okCount,
+        failCount: failCount,
+        lastError: lastError,
+        kindLabel: '文件',
+      );
+    }
+
+    return const ClipboardPushReport(clipboardEmpty: true);
+  }
+
+  Future<bool> _applyDesktopTextClipboard(String text, String sha256Hex) async {
+    _writingDesktopClip = true;
+    try {
+      _lastDesktopClipSig = sha256Hex;
+      _appliedRichSignatures.add(sha256Hex);
+      final ok = await _richClipboard.writeText(text);
+      if (ok) {
+        final post = await _richClipboard.readSnapshot();
+        if (post.signature.isNotEmpty) {
+          _lastDesktopClipSig = post.signature;
+          _appliedRichSignatures.add(post.signature);
+        }
+      }
+      return ok;
+    } finally {
+      _writingDesktopClip = false;
+    }
+  }
+
+  Future<bool> _applyDesktopImageClipboard(
+    String path,
+    String? sha256Hex,
+  ) async {
+    _writingDesktopClip = true;
+    try {
+      if (sha256Hex != null && sha256Hex.isNotEmpty) {
+        _lastDesktopClipSig = sha256Hex;
+        _appliedRichSignatures.add(sha256Hex);
+      }
+      final ok = await _richClipboard.writeImage(path);
+      if (ok) {
+        final post = await _richClipboard.readSnapshot();
+        if (post.signature.isNotEmpty) {
+          _lastDesktopClipSig = post.signature;
+          _appliedRichSignatures.add(post.signature);
+        }
+      }
+      return ok;
+    } finally {
+      _writingDesktopClip = false;
+    }
+  }
+
+  Future<bool> _applyDesktopFilesClipboard(List<String> paths) async {
+    _writingDesktopClip = true;
+    try {
+      final sig = await RichClipboardService.computeFileListSignature(paths);
+      _lastDesktopClipSig = sig;
+      _appliedRichSignatures.add(sig);
+      final ok = await _richClipboard.writeFiles(paths);
+      if (ok) {
+        final post = await _richClipboard.readSnapshot();
+        if (post.signature.isNotEmpty) {
+          _lastDesktopClipSig = post.signature;
+          _appliedRichSignatures.add(post.signature);
+        }
+      }
+      return ok;
+    } finally {
+      _writingDesktopClip = false;
+    }
+  }
+
+  static String _guessMimeType(String path) {
+    final ext = p.extension(path).toLowerCase();
+    switch (ext) {
+      case '.png':
+        return 'image/png';
+      case '.jpg':
+      case '.jpeg':
+        return 'image/jpeg';
+      case '.webp':
+        return 'image/webp';
+      case '.gif':
+        return 'image/gif';
+      case '.pdf':
+        return 'application/pdf';
+      case '.txt':
+      case '.md':
+        return 'text/plain';
+      case '.mp4':
+        return 'video/mp4';
+      case '.zip':
+        return 'application/zip';
+      default:
+        return 'application/octet-stream';
+    }
+  }
+
+  Future<void> _handleLocalClipboardChanged(
+    String text,
+    String sha256Hex,
+  ) async {
+    final entry = ClipboardEntry(
+      id: 'clip-${DateTime.now().millisecondsSinceEpoch}',
+      originDeviceId: settings.deviceId,
+      originDeviceName: settings.deviceName,
+      text: text,
+      sha256Hex: sha256Hex,
+      timestampMs: DateTime.now().millisecondsSinceEpoch,
+      isIncoming: false,
+    );
+    await _broadcastClipboard(entry);
+  }
+
+  Future<ClipboardPushReport> _broadcastClipboard(ClipboardEntry entry) async {
+    final targets =
+        _devices.where((d) => d.permissions.sendClipboard).toList();
+    if (targets.isEmpty) {
+      return const ClipboardPushReport(targetCount: 0);
+    }
+    var okCount = 0;
+    var failCount = 0;
+    String? lastError;
+    await Future.wait(
+      targets.map((target) async {
+        final res = await _client.sendClipboard(target: target, entry: entry);
+        if (res.ok) {
+          okCount++;
+        } else {
+          failCount++;
+          lastError = '${target.name}: ${res.error ?? "失败"}';
+        }
+      }),
+    );
+    if (okCount > 0) {
+      _addClipboardHistory(entry);
+    }
+    return ClipboardPushReport(
+      targetCount: targets.length,
+      okCount: okCount,
+      failCount: failCount,
+      lastError: lastError,
+    );
+  }
+
+  Future<void> _handleIncomingClipboard(ClipboardEntry entry) async {
+    _addClipboardHistory(entry);
+    // Run clipboard write & notification asynchronously so HTTP 200 returns immediately
+    // even when Android is in background/doze.
+    if (_useDesktopRichClipboard) {
+      unawaited(_applyDesktopTextClipboard(entry.text, entry.sha256Hex));
+    } else {
+      unawaited(
+        _clipboardSync?.applyRemoteClipboard(
+          entry,
+          nativeSetter:
+              Platform.isAndroid ? _nativeBridge.setClipboardNative : null,
+        ),
+      );
+    }
+    if (Platform.isAndroid) {
+      final preview = entry.text.length > 60
+          ? '${entry.text.substring(0, 60)}...'
+          : entry.text;
+      unawaited(
+        _nativeBridge.notifyEvent(
+          title: '收到来自 ${entry.originDeviceName} 的剪贴板',
+          body: preview,
+        ),
+      );
+    }
+  }
+
+  Future<void> _handleIncomingFileCompleted({
+    required String transferId,
+    required String fileName,
+    required String senderId,
+    required String senderName,
+    required String mimeType,
+    required String clipKind,
+    required String savedPath,
+    String? localCachePath,
+    required int bytesReceived,
+    required String sha256Hex,
+  }) async {
+    final perms = _lookupPermissions(senderId);
+    final allowClipReceive =
+        settings.globalAcceptClipboard && perms.receiveClipboard;
+    final isImageMime = mimeType.toLowerCase().startsWith('image/');
+    final nowMs = DateTime.now().millisecondsSinceEpoch;
+    final effectiveHash = sha256Hex.isNotEmpty
+        ? sha256Hex
+        : ClipboardEntry.computeHash('$fileName:$bytesReceived:$nowMs');
+
+    if (clipKind == 'clipboard_image' || (isImageMime && allowClipReceive)) {
+      final preview = localCachePath ?? savedPath;
+      final effectiveMime = isImageMime ? mimeType : 'image/png';
+      String? mediaUri =
+          savedPath.startsWith('content://media/') ? savedPath : null;
+
+      if (allowClipReceive) {
+        if (Platform.isAndroid && localCachePath != null) {
+          if (mediaUri != null) {
+            unawaited(
+              _nativeBridge.setClipboardImageNative(
+                localCachePath,
+                existingUri: mediaUri,
+              ),
+            );
+          } else {
+            final res = await _nativeBridge.saveImageToGalleryAndClipboardNative(
+              sourcePath: localCachePath,
+              fileName: fileName,
+              mimeType: effectiveMime,
+              writeClipboard: true,
+            );
+            mediaUri = res.mediaUri;
+          }
+          final subtitle = settings.deleteImageAfterShare
+              ? '临时 · 分享后自动删'
+              : (settings.maxTempImages > 0
+                  ? '临时 · 保留${settings.maxTempImages}张'
+                  : '已入相册');
+          unawaited(
+            _nativeBridge.notifyImageEvent(
+              title: '电脑截图',
+              body: subtitle,
+              imagePath: localCachePath,
+              shareUri: mediaUri ??
+                  (savedPath.startsWith('content://') ? savedPath : null),
+              fileName: fileName,
+              mimeType: effectiveMime,
+              deleteAfterShare: settings.deleteImageAfterShare,
+            ),
+          );
+          unawaited(_refreshTempImageCount());
+        } else if (_useDesktopRichClipboard) {
+          unawaited(_applyDesktopImageClipboard(preview, effectiveHash));
+        }
+      } else if (Platform.isAndroid && localCachePath != null) {
+        unawaited(
+          _nativeBridge.notifyImageEvent(
+            title: '电脑图片',
+            body: fileName,
+            imagePath: localCachePath,
+            shareUri: mediaUri ??
+                (savedPath.startsWith('content://') ? savedPath : null),
+            fileName: fileName,
+            mimeType: effectiveMime,
+            deleteAfterShare: settings.deleteImageAfterShare,
+          ),
+        );
+        unawaited(_refreshTempImageCount());
+      }
+
+      _addClipboardHistory(
+        ClipboardEntry(
+          id: 'clip-img-$nowMs',
+          originDeviceId: senderId,
+          originDeviceName: senderName,
+          contentType: effectiveMime,
+          text: '[图片] $fileName',
+          sha256Hex: effectiveHash,
+          timestampMs: nowMs,
+          isIncoming: true,
+          localImagePath: preview,
+          fileName: fileName,
+          savedPath: mediaUri ?? savedPath,
+        ),
+      );
+      return;
+    }
+
+    if (clipKind == 'clipboard_file') {
+      _addClipboardHistory(
+        ClipboardEntry(
+          id: 'clip-file-$nowMs',
+          originDeviceId: senderId,
+          originDeviceName: senderName,
+          contentType: 'application/x-linkdrop-file',
+          text: '[文件] $fileName',
+          sha256Hex: effectiveHash,
+          timestampMs: nowMs,
+          isIncoming: true,
+          fileName: fileName,
+          savedPath: savedPath,
+        ),
+      );
+      if (allowClipReceive && _useDesktopRichClipboard) {
+        unawaited(_applyDesktopFilesClipboard([savedPath]));
+      }
+      if (Platform.isAndroid) {
+        unawaited(
+          _nativeBridge.notifyEvent(
+            title: '收到来自 $senderName 的复制文件',
+            body: fileName,
+          ),
+        );
+      }
+      return;
+    }
+
+    if (Platform.isAndroid) {
+      unawaited(
+        _nativeBridge.notifyEvent(
+          title: '已收到来自 $senderName 的文件',
+          body: fileName,
+        ),
+      );
+    }
+  }
+
+  void _addClipboardHistory(ClipboardEntry entry) {
+    _clipboardHistory.removeWhere((e) => e.sha256Hex == entry.sha256Hex);
+    _clipboardHistory.insert(0, entry);
+    if (_clipboardHistory.length > 50) {
+      _clipboardHistory.removeRange(50, _clipboardHistory.length);
+    }
+    notifyListeners();
+  }
+
+  void clearClipboardHistory() {
+    _clipboardHistory.clear();
+    notifyListeners();
+  }
+
+  void clearCompletedTransfers() {
+    _transfers.removeWhere(
+      (t) =>
+          t.status == TransferStatus.completed ||
+          t.status == TransferStatus.failed,
+    );
+    notifyListeners();
+  }
+
+  void _handleIncomingFileProgress({
+    required String transferId,
+    required String fileName,
+    required String senderName,
+    required int totalBytes,
+    required int receivedBytes,
+    required bool completed,
+    String? savedPath,
+    String? error,
+  }) {
+    final status = error != null
+        ? TransferStatus.failed
+        : (completed ? TransferStatus.completed : TransferStatus.transferring);
+
+    final idx = _transfers.indexWhere((t) => t.id == transferId);
+    if (idx < 0) {
+      _upsertTransfer(
+        TransferRecord(
+          id: transferId,
+          fileName: fileName,
+          peerName: senderName,
+          direction: TransferDirection.receiving,
+          totalBytes: totalBytes,
+          transferredBytes: receivedBytes,
+          status: status,
+          savedPath: savedPath,
+          errorMessage: error,
+          createdAtMs: DateTime.now().millisecondsSinceEpoch,
+        ),
+      );
+    } else {
+      _transfers[idx] = _transfers[idx].copyWith(
+        transferredBytes: receivedBytes,
+        status: status,
+        savedPath: savedPath,
+        errorMessage: error,
+      );
+      notifyListeners();
+    }
+  }
+
+  void _upsertTransfer(TransferRecord record) {
+    _transfers.insert(0, record);
+    if (_transfers.length > 100) {
+      _transfers.removeRange(100, _transfers.length);
+    }
+    notifyListeners();
+  }
+
+  void _updateTransfer(
+    String id, {
+    int? transferredBytes,
+    TransferStatus? status,
+    String? savedPath,
+    String? errorMessage,
+  }) {
+    final idx = _transfers.indexWhere((t) => t.id == id);
+    if (idx < 0) return;
+    _transfers[idx] = _transfers[idx].copyWith(
+      transferredBytes: transferredBytes,
+      status: status,
+      savedPath: savedPath,
+      errorMessage: errorMessage,
+    );
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _probeTimer?.cancel();
+    _desktopClipTimer?.cancel();
+    _shareSub?.cancel();
+    _quickClipSub?.cancel();
+    _tempImagesRemovedSub?.cancel();
+    _tempImageKeptSub?.cancel();
+    _clipboardSync?.dispose();
+    unawaited(_richClipboard.dispose());
+    _nativeBridge.dispose();
+    _server?.stop();
+    super.dispose();
+  }
+}
