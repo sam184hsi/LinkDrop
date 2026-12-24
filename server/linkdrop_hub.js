@@ -391,17 +391,34 @@ class WsClient {
   }
 }
 
-const PWA_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+const PWA_ICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#2F6BFF"/>
-      <stop offset="100%" stop-color="#1E4FD6"/>
+    <linearGradient id="bg2" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#232732"/>
+      <stop offset="50%" stop-color="#171A21"/>
+      <stop offset="100%" stop-color="#101218"/>
+    </linearGradient>
+    <radialGradient id="sheen2" cx="50%" cy="0%" r="74%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="silver2" gradientUnits="userSpaceOnUse" x1="240" y1="280" x2="780" y2="540">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#C8D2E1"/>
+    </linearGradient>
+    <linearGradient id="iceblue2" gradientUnits="userSpaceOnUse" x1="780" y1="740" x2="240" y2="480">
+      <stop offset="0%" stop-color="#79B8FF"/>
+      <stop offset="100%" stop-color="#3574F7"/>
     </linearGradient>
   </defs>
-  <rect width="512" height="512" rx="116" fill="url(#g)"/>
-  <g fill="none" stroke="#FFFFFF" stroke-width="34" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M180 288l-28 28a56 56 0 0 0 79 79l56-56a56 56 0 0 0 0-79"/>
-    <path d="M332 224l28-28a56 56 0 0 0-79-79l-56 56a56 56 0 0 0 0 79"/>
+  <rect width="1024" height="1024" fill="url(#bg2)"/>
+  <rect width="1024" height="1024" fill="url(#sheen2)"/>
+  <rect x="136" y="136" width="752" height="752" rx="188" fill="none" stroke="#FFFFFF" stroke-opacity="0.06" stroke-width="4"/>
+  <g transform="rotate(-45 512 512)" fill="none" stroke-width="68" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M 272 414 L 716 414" stroke="url(#silver2)"/>
+    <path d="M 606 304 L 728 414 L 606 524" stroke="url(#silver2)"/>
+    <path d="M 752 610 L 308 610" stroke="url(#iceblue2)"/>
+    <path d="M 418 500 L 296 610 L 418 720" stroke="url(#iceblue2)"/>
   </g>
 </svg>`;
 
@@ -413,8 +430,8 @@ function buildManifestJson(hubName) {
     start_url: '/',
     scope: '/',
     display: 'standalone',
-    background_color: '#111215',
-    theme_color: '#2F6BFF',
+    background_color: '#101218',
+    theme_color: '#171A21',
     icons: [
       {
         src: '/icon.svg',
@@ -499,10 +516,12 @@ body {
 .brand { display: flex; align-items: center; gap: 10px; }
 .brand-icon {
   width: 34px; height: 34px; border-radius: 10px;
-  background: linear-gradient(135deg, #2F6BFF, #1E4FD6);
-  display: grid; place-items: center; color: #fff; font-weight: 700; font-size: 16px;
-  box-shadow: 0 4px 12px rgba(37, 99, 235, 0.28);
+  overflow: hidden; background: #171A21;
+  display: grid; place-items: center;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.28);
+  border: 1px solid rgba(255, 255, 255, 0.10);
 }
+.brand-icon img { width: 100%; height: 100%; display: block; }
 .brand h1 { margin: 0; font-size: 18px; font-weight: 700; letter-spacing: -0.2px; }
 .brand small { display: block; font-size: 11.5px; color: var(--text-2); margin-top: 1px; }
 .pill {
@@ -634,7 +653,7 @@ textarea { resize: vertical; min-height: 76px; }
 <div class="wrap">
   <div class="topbar">
     <div class="brand">
-      <div class="brand-icon">L</div>
+      <div class="brand-icon"><img src="/icon.svg" alt="LinkDrop" /></div>
       <div>
         <h1>LinkDrop</h1>
         <small id="hubSubtitle">${safeHubName} · Tailscale Hub</small>

@@ -129,7 +129,7 @@ class KeepAliveService : Service() {
             val notif = builder
                 .setContentTitle("LinkDrop 后台保活已暂停")
                 .setContentText("已达 Android 15 每日 6 小时数据同步配额，点此打开应用重新恢复监听")
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setSmallIcon(R.drawable.ic_stat_linkdrop)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()
@@ -197,7 +197,7 @@ class KeepAliveService : Service() {
         return builder
             .setContentTitle("LinkDrop · 点此一键推送剪贴板")
             .setContentText(subtitle)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+            .setSmallIcon(R.drawable.ic_stat_linkdrop)
             .setOngoing(true)
             .setContentIntent(pushClipPendingIntent)
             .addAction(pushAction)

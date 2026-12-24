@@ -1105,7 +1105,7 @@ class MainActivity : FlutterActivity() {
             builder
                 .setContentTitle(title)
                 .setContentText(body)
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setSmallIcon(R.drawable.ic_stat_linkdrop)
                 .setAutoCancel(true)
                 .setOnlyAlertOnce(false)
                 .setGroup("linkdrop_screenshot_popup")
@@ -1180,7 +1180,7 @@ class MainActivity : FlutterActivity() {
             builder
                 .setContentTitle(title)
                 .setContentText(subtitle)
-                .setSmallIcon(android.R.drawable.stat_sys_download)
+                .setSmallIcon(R.drawable.ic_stat_linkdrop)
                 .setAutoCancel(false)
                 .setOnlyAlertOnce(false)
                 .setGroup("linkdrop_file_offer_$notifId")
@@ -1243,7 +1243,7 @@ class MainActivity : FlutterActivity() {
                 .setContentTitle(title)
                 .setContentText(body)
                 .setStyle(Notification.BigTextStyle().bigText(body))
-                .setSmallIcon(android.R.drawable.stat_sys_download_done)
+                .setSmallIcon(R.drawable.ic_stat_linkdrop)
                 .setAutoCancel(true)
                 .setContentIntent(pi)
                 .build()

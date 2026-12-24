@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:ui';
 
 import 'package:material_ui/material_ui.dart';
@@ -185,16 +186,33 @@ class _DesktopShell extends StatelessWidget {
                       child: Row(
                         children: [
                           Container(
-                            width: 34,
-                            height: 34,
+                            width: 36,
+                            height: 36,
                             decoration: BoxDecoration(
-                              color: c.accent,
+                              gradient: const LinearGradient(
+                                begin: Alignment.topCenter,
+                                end: Alignment.bottomCenter,
+                                colors: [
+                                  Color(0xFF232732),
+                                  Color(0xFF171A21),
+                                  Color(0xFF101218),
+                                ],
+                              ),
                               borderRadius: BorderRadius.circular(10),
+                              border: Border.all(
+                                color: Colors.white.withValues(alpha: 0.12),
+                                width: 0.8,
+                              ),
+                              boxShadow: [
+                                BoxShadow(
+                                  color: Colors.black.withValues(alpha: 0.18),
+                                  blurRadius: 8,
+                                  offset: const Offset(0, 3),
+                                ),
+                              ],
                             ),
-                            child: const Icon(
-                              Icons.bolt_rounded,
-                              color: Colors.white,
-                              size: 20,
+                            child: CustomPaint(
+                              painter: _LinkDropBrandMarkPainter(),
                             ),
                           ),
                           const SizedBox(width: 10),
@@ -421,4 +439,54 @@ class _GlobalSyncNoticeBanner extends StatelessWidget {
       ),
     );
   }
+}
+
+class _LinkDropBrandMarkPainter extends CustomPainter {
+  @override
+  void paint(Canvas canvas, Size size) {
+    final s = size.width / 1024.0;
+    canvas.save();
+    canvas.translate(size.width / 2, size.height / 2);
+    canvas.rotate(-math.pi / 4);
+    canvas.translate(-512 * s, -512 * s);
+
+    final silverPaint = Paint()
+      ..shader = LinearGradient(
+        colors: const [Color(0xFFFFFFFF), Color(0xFFC8D2E1)],
+      ).createShader(Rect.fromLTWH(240 * s, 280 * s, 540 * s, 260 * s))
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 76 * s
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    final bluePaint = Paint()
+      ..shader = LinearGradient(
+        colors: const [Color(0xFF3574F7), Color(0xFF79B8FF)],
+      ).createShader(Rect.fromLTWH(240 * s, 480 * s, 540 * s, 260 * s))
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 76 * s
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    final upper = Path()
+      ..moveTo(272 * s, 414 * s)
+      ..lineTo(716 * s, 414 * s)
+      ..moveTo(606 * s, 304 * s)
+      ..lineTo(728 * s, 414 * s)
+      ..lineTo(606 * s, 524 * s);
+    canvas.drawPath(upper, silverPaint);
+
+    final lower = Path()
+      ..moveTo(752 * s, 610 * s)
+      ..lineTo(308 * s, 610 * s)
+      ..moveTo(418 * s, 500 * s)
+      ..lineTo(296 * s, 610 * s)
+      ..lineTo(418 * s, 720 * s);
+    canvas.drawPath(lower, bluePaint);
+
+    canvas.restore();
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
