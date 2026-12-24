@@ -48,7 +48,12 @@ function parseArgs(argv) {
     const a = argv[i];
     const next = () => (i + 1 < argv.length ? argv[++i] : '');
     if (a === '--bind') opts.bind = next().trim() || opts.bind;
-    else if (a === '--port') opts.port = parseInt(next(), 10) || opts.port;
+    else if (a === '--port') {
+      const parsed = parseInt(next(), 10);
+      if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 65535) {
+        opts.port = parsed;
+      }
+    }
     else if (a === '--name') opts.name = next().trim() || opts.name;
     else if (a === '--token') opts.token = next().trim();
     else if (a === '--token-file') opts.tokenFile = next().trim();
@@ -1344,14 +1349,28 @@ textarea { resize: vertical; min-height: 76px; }
 </html>`;
 }
 
-function main() {
-  const opts = parseArgs(process.argv.slice(2));
+function createHubServer(rawOpts) {
+  const opts = {
+    bind: '127.0.0.1',
+    port: 53320,
+    name: os.hostname() || 'LinkDrop Hub',
+    token: '',
+    tokenFile: '',
+    spoolDir: path.join(os.tmpdir(), 'linkdrop-hub-spool'),
+    maxFileMb: 512,
+    maxSpoolMb: 2048,
+    quiet: false,
+    ...rawOpts,
+  };
   const token = loadOrCreateToken(opts);
   const hubId = `hub-${crypto.createHash('sha256').update(opts.name).digest('hex').slice(0, 10)}`;
   const maxFileBytes = opts.maxFileMb * 1024 * 1024;
   const maxSpoolBytes = opts.maxSpoolMb * 1024 * 1024;
   const pwaHtml = buildPwaHtml(opts.name);
   const manifestJson = buildManifestJson(opts.name);
+  const log = (...args) => {
+    if (!opts.quiet) console.log(...args);
+  };
 
   fs.mkdirSync(opts.spoolDir, { recursive: true });
   try {
@@ -1480,7 +1499,18 @@ function main() {
   }
 
   function parseRequestUrl(req) {
-    return new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const rawUrl = typeof req.url === 'string' ? req.url : '/';
+    // Reject protocol-relative (`//...`) or non-origin-form request targets
+    // and never interpolate untrusted Host headers into the URL base, so
+    // malformed requests cleanly get HTTP 400 instead of crashing the Hub.
+    if (!rawUrl.startsWith('/') || rawUrl.startsWith('//')) {
+      return null;
+    }
+    try {
+      return new URL(rawUrl, 'http://localhost');
+    } catch (_) {
+      return null;
+    }
   }
 
   function isAuthorized(req, urlObj) {
@@ -1678,59 +1708,65 @@ function main() {
   }
 
   const server = http.createServer(async (req, res) => {
-    const urlObj = parseRequestUrl(req);
-    const pathname = urlObj.pathname;
+    try {
+      const urlObj = parseRequestUrl(req);
+      if (!urlObj) {
+        return sendJson(res, 400, { ok: false, error: 'Malformed request URL' });
+      }
+      const pathname = urlObj.pathname;
 
-    // 1. Mobile Web / iPhone PWA static routes (no secrets exposed until token login)
-    if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
-      res.writeHead(200, {
-        'content-type': 'text/html; charset=utf-8',
-        'content-length': Buffer.byteLength(pwaHtml),
-        'cache-control': 'no-cache',
-        'referrer-policy': 'no-referrer',
-        'x-content-type-options': 'nosniff',
-      });
-      res.end(pwaHtml);
-      return;
-    }
+      // 1. Mobile Web / iPhone PWA static routes (no secrets exposed until token login)
+      if (req.method === 'GET' && (pathname === '/' || pathname === '/index.html')) {
+        res.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': Buffer.byteLength(pwaHtml),
+          'cache-control': 'no-cache',
+          'referrer-policy': 'no-referrer',
+          'x-content-type-options': 'nosniff',
+        });
+        res.end(pwaHtml);
+        return;
+      }
 
-    if (req.method === 'GET' && pathname === '/manifest.webmanifest') {
-      res.writeHead(200, {
-        'content-type': 'application/manifest+json; charset=utf-8',
-        'content-length': Buffer.byteLength(manifestJson),
-        'cache-control': 'public, max-age=3600',
-      });
-      res.end(manifestJson);
-      return;
-    }
+      if (req.method === 'GET' && pathname === '/manifest.webmanifest') {
+        res.writeHead(200, {
+          'content-type': 'application/manifest+json; charset=utf-8',
+          'content-length': Buffer.byteLength(manifestJson),
+          'cache-control': 'public, max-age=3600',
+        });
+        res.end(manifestJson);
+        return;
+      }
 
-    if (req.method === 'GET' && pathname === '/icon.svg') {
-      res.writeHead(200, {
-        'content-type': 'image/svg+xml; charset=utf-8',
-        'content-length': Buffer.byteLength(PWA_ICON_SVG),
-        'cache-control': 'public, max-age=86400',
-      });
-      res.end(PWA_ICON_SVG);
-      return;
-    }
+      if (req.method === 'GET' && pathname === '/icon.svg') {
+        res.writeHead(200, {
+          'content-type': 'image/svg+xml; charset=utf-8',
+          'content-length': Buffer.byteLength(PWA_ICON_SVG),
+          'cache-control': 'public, max-age=86400',
+        });
+        res.end(PWA_ICON_SVG);
+        return;
+      }
 
-    // 2. Public capability probe (no secrets or peer list)
-    if (req.method === 'GET' && pathname === '/api/v1/info') {
-      return sendJson(res, 200, {
-        deviceId: hubId,
-        deviceName: opts.name,
-        platform: 'linux',
-        version: '1.6.0',
-        port: opts.port,
-        requiresToken: Boolean(token),
-        acceptingFiles: false,
-        acceptingClipboard: false,
-        supportsFileOffer: true,
-        supportsRelay: true,
-        supportsPwa: true,
-        isHub: true,
-      });
-    }
+      // 2. Public capability probe (no secrets or peer list)
+      if (req.method === 'GET' && pathname === '/api/v1/info') {
+        const addr = server.address();
+        const activePort = addr && typeof addr === 'object' ? addr.port : opts.port;
+        return sendJson(res, 200, {
+          deviceId: hubId,
+          deviceName: opts.name,
+          platform: 'linux',
+          version: '1.6.1',
+          port: activePort,
+          requiresToken: Boolean(token),
+          acceptingFiles: false,
+          acceptingClipboard: false,
+          supportsFileOffer: true,
+          supportsRelay: true,
+          supportsPwa: true,
+          isHub: true,
+        });
+      }
 
     // 3. Hub Peers list
     if (req.method === 'GET' && pathname === '/api/v1/hub/peers') {
@@ -2015,105 +2051,139 @@ function main() {
       return;
     }
 
-    return sendJson(res, 404, { ok: false, error: 'Not found' });
+      return sendJson(res, 404, { ok: false, error: 'Not found' });
+    } catch (err) {
+      try {
+        if (!res.headersSent) {
+          sendJson(res, 500, { ok: false, error: 'Internal server error' });
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      } catch (_) {}
+    }
+  });
+
+  server.on('clientError', (err, socket) => {
+    try {
+      if (socket.writable) {
+        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      }
+    } catch (_) {}
+    try {
+      socket.destroy();
+    } catch (_) {}
   });
 
   server.on('upgrade', (req, socket) => {
-    const urlObj = parseRequestUrl(req);
-    if (urlObj.pathname !== '/api/v1/ws') {
-      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-    if (!isAuthorized(req, urlObj)) {
-      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-    const wsKey = req.headers['sec-websocket-key'];
-    if (!wsKey) {
-      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
-      socket.destroy();
-      return;
-    }
+    try {
+      const urlObj = parseRequestUrl(req);
+      if (!urlObj) {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (urlObj.pathname !== '/api/v1/ws') {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      if (!isAuthorized(req, urlObj)) {
+        socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      const wsKey = req.headers['sec-websocket-key'];
+      if (!wsKey) {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
 
-    const peerId = String(
-      req.headers['x-linkdrop-sender-id'] ||
-        urlObj.searchParams.get('deviceId') ||
-        ''
-    ).trim();
-    const peerName =
-      safeDecodeComponent(
-        req.headers['x-linkdrop-sender-name'] ||
-          urlObj.searchParams.get('deviceName') ||
+      const peerId = String(
+        req.headers['x-linkdrop-sender-id'] ||
+          urlObj.searchParams.get('deviceId') ||
           ''
-      ).trim() || peerId;
-    const peerPlatform = String(
-      req.headers['x-linkdrop-platform'] ||
-        urlObj.searchParams.get('platform') ||
-        'unknown'
-    ).trim();
+      ).trim();
+      const peerName =
+        safeDecodeComponent(
+          req.headers['x-linkdrop-sender-name'] ||
+            urlObj.searchParams.get('deviceName') ||
+            ''
+        ).trim() || peerId;
+      const peerPlatform = String(
+        req.headers['x-linkdrop-platform'] ||
+          urlObj.searchParams.get('platform') ||
+          'unknown'
+      ).trim();
 
-    const accept = crypto
-      .createHash('sha1')
-      .update(`${wsKey}${WS_GUID}`)
-      .digest('base64');
+      const accept = crypto
+        .createHash('sha1')
+        .update(`${wsKey}${WS_GUID}`)
+        .digest('base64');
 
-    socket.write(
-      [
-        'HTTP/1.1 101 Switching Protocols',
-        'Upgrade: websocket',
-        'Connection: Upgrade',
-        `Sec-WebSocket-Accept: ${accept}`,
-        '',
-        '',
-      ].join('\r\n')
-    );
+      socket.write(
+        [
+          'HTTP/1.1 101 Switching Protocols',
+          'Upgrade: websocket',
+          'Connection: Upgrade',
+          `Sec-WebSocket-Accept: ${accept}`,
+          '',
+          '',
+        ].join('\r\n')
+      );
 
-    const effectiveId = peerId || `anon-${crypto.randomBytes(4).toString('hex')}`;
-    const prev = clients.get(effectiveId);
-    const client = new WsClient(socket, {
-      id: effectiveId,
-      name: peerName || effectiveId,
-      platform: peerPlatform,
-      onMessage: (c, text) => {
-        try {
-          const parsed = JSON.parse(text);
-          if (parsed && parsed.type === 'ping') {
-            c.sendJson({ type: 'pong', deviceId: hubId });
+      const effectiveId = peerId || `anon-${crypto.randomBytes(4).toString('hex')}`;
+      const prev = clients.get(effectiveId);
+      const client = new WsClient(socket, {
+        id: effectiveId,
+        name: peerName || effectiveId,
+        platform: peerPlatform,
+        onMessage: (c, text) => {
+          try {
+            const parsed = JSON.parse(text);
+            if (parsed && parsed.type === 'ping') {
+              c.sendJson({ type: 'pong', deviceId: hubId });
+            }
+          } catch (_) {}
+        },
+        onClose: (c) => {
+          if (clients.get(c.id) === c) {
+            clients.delete(c.id);
+            log(`[hub] - disconnected: ${c.name} (${c.id}), online=${clients.size}`);
+            broadcastHubPeers();
           }
-        } catch (_) {}
-      },
-      onClose: (c) => {
-        if (clients.get(c.id) === c) {
-          clients.delete(c.id);
-          console.log(`[hub] - disconnected: ${c.name} (${c.id}), online=${clients.size}`);
-          broadcastHubPeers();
-        }
-      },
-    });
+        },
+      });
 
-    clients.set(effectiveId, client);
-    if (prev && prev !== client) {
-      prev.close();
+      clients.set(effectiveId, client);
+      if (prev && prev !== client) {
+        prev.close();
+      }
+      log(
+        `[hub] + connected: ${client.name} (${client.id}, ${client.platform}), online=${clients.size}`
+      );
+      client.sendJson({
+        type: 'hello',
+        deviceId: hubId,
+        deviceName: opts.name,
+        isHub: true,
+      });
+      broadcastHubPeers();
+    } catch (_) {
+      try {
+        socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      } catch (_) {}
+      try {
+        socket.destroy();
+      } catch (_) {}
     }
-    console.log(
-      `[hub] + connected: ${client.name} (${client.id}, ${client.platform}), online=${clients.size}`
-    );
-    client.sendJson({
-      type: 'hello',
-      deviceId: hubId,
-      deviceName: opts.name,
-      isHub: true,
-    });
-    broadcastHubPeers();
   });
 
   const heartbeat = setInterval(() => {
     const now = Date.now();
     for (const c of clients.values()) {
       if (now - c.lastActivityMs > 85 * 1000) {
-        console.log(`[hub] ! timeout: ${c.name} (${c.id})`);
+        log(`[hub] ! timeout: ${c.name} (${c.id})`);
         c.close();
       } else {
         c.sendPing();
@@ -2123,22 +2193,46 @@ function main() {
   }, 25 * 1000);
   if (heartbeat.unref) heartbeat.unref();
 
+  function close() {
+    return new Promise((resolve) => {
+      clearInterval(heartbeat);
+      for (const c of clients.values()) c.close();
+      for (const id of Array.from(relayFiles.keys())) removeRelayFile(id);
+      server.close(() => resolve());
+    });
+  }
+
+  return { server, token, hubId, opts, close };
+}
+
+function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const hub = createHubServer(opts);
+
   function shutdown() {
-    clearInterval(heartbeat);
-    for (const c of clients.values()) c.close();
-    for (const id of Array.from(relayFiles.keys())) removeRelayFile(id);
-    server.close(() => process.exit(0));
+    hub.close().then(() => process.exit(0));
     setTimeout(() => process.exit(0), 2000).unref();
   }
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 
-  server.listen(opts.port, opts.bind, () => {
-    const hubUri = `linkdrop://hub?host=${encodeURIComponent(opts.bind)}&port=${opts.port}&token=${encodeURIComponent(token)}&name=${encodeURIComponent(opts.name)}`;
-    console.log(`[linkdrop-hub] listening on ${opts.bind}:${opts.port} (name=${opts.name})`);
-    console.log(`[linkdrop-hub] web PWA: http://${opts.bind}:${opts.port}/`);
+  hub.server.listen(opts.port, opts.bind, () => {
+    const addr = hub.server.address();
+    const activePort = addr && typeof addr === 'object' ? addr.port : opts.port;
+    const hubUri = `linkdrop://hub?host=${encodeURIComponent(opts.bind)}&port=${activePort}&token=${encodeURIComponent(hub.token)}&name=${encodeURIComponent(opts.name)}`;
+    console.log(`[linkdrop-hub] listening on ${opts.bind}:${activePort} (name=${opts.name})`);
+    console.log(`[linkdrop-hub] web PWA: http://${opts.bind}:${activePort}/`);
     console.log(`[linkdrop-hub] pair uri: ${hubUri}`);
   });
 }
 
-main();
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  createHubServer,
+  parseArgs,
+  detectMagicFileType,
+  sanitizeFileName,
+};
