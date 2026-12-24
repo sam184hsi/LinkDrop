@@ -6,7 +6,7 @@ A cross-platform peer-to-peer file and rich clipboard sync app built with **Flut
 
 ## Key Features
 
-- **Rich Cross-Device Clipboard (Text + Screenshots/Images + Copied Files ≤ 50 MB)**
+- **Rich Cross-Device Clipboard (Text + Screenshots/Images + Copied Files ≤ 500 MB)**
   - Native desktop clipboard engine with zero extra runtime packages: **Linux X11 (GTK3/GdkPixbuf via Python `ctypes`)**, **Linux Wayland (`wl-clipboard`)**, **Windows (PowerShell WinForms)**, and **macOS (`osascript` / `pbcopy`)**. Supports `Ctrl+C`, website copy buttons, screenshots, and file copies from file managers.
   - Incoming PC screenshots on Android are saved directly to `Pictures/LinkDrop` via `MediaStore` (instantly surfaced in chat apps) and shown in a custom full-width floating notification pill with **Share**, **Save Permanently**, and **Delete** buttons.
 - **Metadata-Only File Offer Confirmation (Zero Wasted Bandwidth)**

@@ -14,7 +14,7 @@ import 'package:path/path.dart' as p;
 import 'package:shelf/shelf.dart';
 import 'package:shelf_router/shelf_router.dart';
 
-const int _maxAutoClipFileBytes = 50 * 1024 * 1024; // 50 MB
+const int _maxAutoClipFileBytes = 500 * 1024 * 1024; // 500 MB
 
 /// Full-featured PC terminal + Local Web Console receiver & sender for LinkDrop.
 ///
@@ -541,7 +541,7 @@ Future<void> main(List<String> args) async {
       final size = await f.length();
       if (size > _maxAutoClipFileBytes) {
         stdout.writeln(
-          '[CLIPBOARD FILE SKIP] ${p.basename(fp)} 超过 50 MB 自动同步上限 (${(size / 1024 / 1024).toStringAsFixed(1)} MB)，请用拖拽发送',
+          '[CLIPBOARD FILE SKIP] ${p.basename(fp)} 超过 500 MB 自动同步上限 (${(size / 1024 / 1024).toStringAsFixed(1)} MB)，请用拖拽发送',
         );
         continue;
       }
@@ -551,7 +551,7 @@ Future<void> main(List<String> args) async {
       return {
         'ok': false,
         'sent': 0,
-        'error': '复制的文件为空或超过 50 MB 自动同步上限',
+        'error': '复制的文件为空或超过 500 MB 自动同步上限',
       };
     }
 

@@ -76,7 +76,6 @@ class _ClipboardPageState extends State<ClipboardPage> {
     final history = widget.controller.clipboardHistory;
     final pendingOffers = widget.controller.pendingFileOffers;
     final isMuted = widget.controller.isImageReceiveMuted;
-    final syncErr = widget.controller.lastSyncError;
 
     final thumbCacheWidth =
         (MediaQuery.sizeOf(context).width * MediaQuery.devicePixelRatioOf(context))
@@ -107,36 +106,6 @@ class _ClipboardPageState extends State<ClipboardPage> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-          if (syncErr != null) ...[
-            GlassCard(
-              padding: const EdgeInsets.fromLTRB(14, 12, 8, 12),
-              child: Row(
-                children: [
-                  Icon(Icons.error_outline_rounded, color: c.danger, size: 20),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      syncErr,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        height: 1.4,
-                        color: c.textPrimary,
-                      ),
-                    ),
-                  ),
-                  IconButton(
-                    icon: Icon(
-                      Icons.close_rounded,
-                      size: 18,
-                      color: c.textSecondary,
-                    ),
-                    onPressed: widget.controller.clearLastSyncError,
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 12),
-          ],
           if (isMuted) ...[
             GlassCard(
               padding: const EdgeInsets.all(14),

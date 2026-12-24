@@ -1580,5 +1580,9 @@ void main() {
       expect(xml, contains('name="open_out"'));
       expect(xml, contains('path="open_out/"'));
     });
+
+    test('auto-clipboard file sync limit is 500 MB', () {
+      expect(AppController.maxAutoClipFileBytes, 500 * 1024 * 1024);
+    });
   });
 }

@@ -44,7 +44,7 @@ class AppController extends ChangeNotifier {
         _client = client ?? LinkDropClient(),
         _nativeBridge = nativeBridge ?? NativeBridge();
 
-  static const int maxAutoClipFileBytes = 50 * 1024 * 1024; // 50 MB
+  static const int maxAutoClipFileBytes = 500 * 1024 * 1024; // 500 MB
 
   final StorageService _storage;
   final LinkDropClient _client;
@@ -2248,7 +2248,8 @@ class AppController extends ChangeNotifier {
         _recordAutoSentSignature(snap.signature);
       }
       final report = await _broadcastRichSnapshot(snap, isAutoSync: true);
-      if (report.failCount > 0 && report.lastError != null) {
+      if (report.lastError != null &&
+          (report.failCount > 0 || report.okCount == 0)) {
         final raw = report.lastError!;
         _lastSyncError = raw.contains('401') || raw.contains('Invalid token')
             ? '$raw（配对口令不匹配：请在「设备」页粘贴对方配对链接，或在两端的「设置」里统一口令）'
@@ -2432,23 +2433,40 @@ class AppController extends ChangeNotifier {
 
     if (snap.kind == RichClipboardKind.files && snap.filePaths.isNotEmpty) {
       final allowed = <File>[];
+      final oversized = <({String name, int bytes})>[];
       for (final fp in snap.filePaths) {
         final f = File(fp);
         if (!await f.exists()) continue;
         final len = await f.length();
-        if (len > 0 && len <= maxAutoClipFileBytes) {
+        if (len > maxAutoClipFileBytes) {
+          oversized.add((name: p.basename(fp), bytes: len));
+        } else if (len > 0) {
           allowed.add(f);
         }
       }
+      String? oversizedMessage;
+      if (oversized.isNotEmpty) {
+        if (oversized.length == 1) {
+          final mb = (oversized.first.bytes / (1024 * 1024)).toStringAsFixed(0);
+          oversizedMessage =
+              '「${oversized.first.name}」($mb MB) 超过 500 MB 复制自动同步上限，请在「传输」页手动发送';
+        } else {
+          oversizedMessage =
+              '有 ${oversized.length} 个复制文件超过 500 MB 自动同步上限，请在「传输」页手动发送';
+        }
+      }
       if (allowed.isEmpty) {
-        return const ClipboardPushReport(
+        return ClipboardPushReport(
           targetCount: 0,
-          lastError: '复制的文件超过 50 MB 自动同步上限，请在「传输」页发送',
+          failCount: oversized.isNotEmpty ? oversized.length : 0,
+          lastError: oversizedMessage ??
+              '复制的文件为空或超过 500 MB 自动同步上限，请在「传输」页发送',
+          kindLabel: '复制的文件',
         );
       }
       var okCount = 0;
-      var failCount = 0;
-      String? lastError;
+      var failCount = oversized.length;
+      String? lastError = oversizedMessage;
       for (final file in allowed) {
         final fileName = p.basename(file.path);
         final fileSize = await file.length();

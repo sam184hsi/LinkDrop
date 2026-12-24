@@ -86,23 +86,50 @@ class _HomeShellState extends State<HomeShell> {
           ];
 
           final isWide = MediaQuery.sizeOf(context).width >= 740;
+          final syncErr = widget.controller.lastSyncError;
           final bodyStack = IndexedStack(
             index: _selectedIndex,
             children: pages,
           );
+          final banner = syncErr == null
+              ? null
+              : _GlobalSyncNoticeBanner(
+                  message: syncErr,
+                  onDismiss: widget.controller.clearLastSyncError,
+                  onOpenTransfer: syncErr.contains('「传输」') && _selectedIndex != 1
+                      ? () {
+                          widget.controller.clearLastSyncError();
+                          setState(() => _selectedIndex = 1);
+                        }
+                      : null,
+                );
           if (isWide) {
             return _DesktopShell(
               controller: widget.controller,
               selectedIndex: _selectedIndex,
               destinations: _destinations,
               onSelected: (i) => setState(() => _selectedIndex = i),
+              banner: banner,
               content: bodyStack,
             );
           }
 
           return Scaffold(
             extendBody: true,
-            body: bodyStack,
+            body: banner == null
+                ? bodyStack
+                : Column(
+                    children: [
+                      SafeArea(
+                        bottom: false,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 10, 16, 4),
+                          child: banner,
+                        ),
+                      ),
+                      Expanded(child: bodyStack),
+                    ],
+                  ),
             bottomNavigationBar: FloatingGlassDock(
               selectedIndex: _selectedIndex,
               items: _destinations,
@@ -122,6 +149,7 @@ class _DesktopShell extends StatelessWidget {
     required this.selectedIndex,
     required this.destinations,
     required this.onSelected,
+    this.banner,
     required this.content,
   });
 
@@ -130,6 +158,7 @@ class _DesktopShell extends StatelessWidget {
   final List<({IconData icon, IconData selectedIcon, String label})>
       destinations;
   final ValueChanged<int> onSelected;
+  final Widget? banner;
   final Widget content;
 
   @override
@@ -312,9 +341,81 @@ class _DesktopShell extends StatelessWidget {
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 920),
-                child: content,
+                child: banner == null
+                    ? content
+                    : Column(
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(18, 14, 18, 2),
+                            child: banner!,
+                          ),
+                          Expanded(child: content),
+                        ],
+                      ),
               ),
             ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _GlobalSyncNoticeBanner extends StatelessWidget {
+  const _GlobalSyncNoticeBanner({
+    required this.message,
+    required this.onDismiss,
+    this.onOpenTransfer,
+  });
+
+  final String message;
+  final VoidCallback onDismiss;
+  final VoidCallback? onOpenTransfer;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = AppColors.of(context);
+    final isLimitWarning = message.contains('自动同步上限');
+    final accentColor = isLimitWarning ? c.warning : c.danger;
+    return GlassCard(
+      padding: const EdgeInsets.fromLTRB(14, 10, 8, 10),
+      child: Row(
+        children: [
+          Icon(
+            isLimitWarning
+                ? Icons.info_outline_rounded
+                : Icons.error_outline_rounded,
+            color: accentColor,
+            size: 20,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Text(
+              message,
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.4,
+                color: c.textPrimary,
+              ),
+            ),
+          ),
+          if (onOpenTransfer != null) ...[
+            const SizedBox(width: 8),
+            GlassButton(
+              label: '去传输',
+              primary: false,
+              compact: true,
+              onTap: onOpenTransfer,
+            ),
+          ],
+          IconButton(
+            icon: Icon(
+              Icons.close_rounded,
+              size: 18,
+              color: c.textSecondary,
+            ),
+            tooltip: '关闭提示',
+            onPressed: onDismiss,
           ),
         ],
       ),
