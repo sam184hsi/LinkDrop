@@ -98,6 +98,14 @@
             android:noHistory="true"
             android:launchMode="singleInstance" />
 
+        <activity
+            android:name=".OpenSavedFileActivity"
+            android:exported="false"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:taskAffinity="dev.linkdrop.linkdrop.openfile"
+            android:excludeFromRecents="true"
+            android:noHistory="true" />
+
         <receiver
             android:name=".ImageActionReceiver"
             android:exported="false" />

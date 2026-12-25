@@ -201,7 +201,6 @@ class LinkDropServer {
   int? get boundPort => _httpServer?.port;
   bool isPeerConnectedViaWs(String peerId) =>
       peerId.isNotEmpty && _peerWsClients.containsKey(peerId);
-  Set<String> get connectedWsPeerIds => Set.unmodifiable(_peerWsClients.keys);
 
   List<Map<String, dynamic>> get connectedWsPeersSnapshot =>
       _peerWsMeta.values.map((m) => m.toJson()).toList();

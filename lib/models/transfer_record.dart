@@ -50,8 +50,6 @@ class TransferSpeedTracker {
   int _lastSampleBytes = 0;
   double _smoothedBps = 0;
 
-  double get currentBps => _smoothedBps;
-
   double recordProgress(int transferredBytes, {int? nowMs}) {
     final now = nowMs ?? DateTime.now().millisecondsSinceEpoch;
     if (transferredBytes <= 0) return _smoothedBps;

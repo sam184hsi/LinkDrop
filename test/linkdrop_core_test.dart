@@ -1584,5 +1584,82 @@ void main() {
     test('auto-clipboard file sync limit is 500 MB', () {
       expect(AppController.maxAutoClipFileBytes, 500 * 1024 * 1024);
     });
+
+    test('RichClipboardService skips password-manager and concealed clipboard markers', () async {
+      final svc = RichClipboardService();
+
+      expect(
+        RichClipboardService.hasSensitiveClipboardTargets(const [
+          'UTF8_STRING',
+          'org.nspasteboard.ConcealedType',
+        ]),
+        isTrue,
+      );
+      expect(
+        RichClipboardService.hasSensitiveClipboardTargets(const [
+          'Text',
+          'ExcludeClipboardContentFromMonitorProcessing',
+        ]),
+        isTrue,
+      );
+      expect(
+        RichClipboardService.hasSensitiveClipboardTargets(const [
+          'Clipboard Viewer Ignore',
+        ]),
+        isTrue,
+      );
+      expect(
+        RichClipboardService.hasSensitiveClipboardTargets(const [
+          'UTF8_STRING',
+          'text/plain;charset=utf-8',
+        ]),
+        isFalse,
+      );
+
+      final sensitiveFlagSnap = await svc.parseReaderJsonForTest(const {
+        'kind': 'text',
+        'text': 'super-secret-password',
+        'sensitive': true,
+      });
+      expect(sensitiveFlagSnap.kind, RichClipboardKind.empty);
+
+      final concealedTargetSnap = await svc.parseReaderJsonForTest(const {
+        'kind': 'text',
+        'text': 'super-secret-password',
+        'targets': ['UTF8_STRING', 'org.nspasteboard.ConcealedType'],
+      });
+      expect(concealedTargetSnap.kind, RichClipboardKind.empty);
+
+      final normalSnap = await svc.parseReaderJsonForTest(const {
+        'kind': 'text',
+        'text': 'hello linkdrop',
+        'targets': ['UTF8_STRING'],
+      });
+      expect(normalSnap.kind, RichClipboardKind.text);
+      expect(normalSnap.text, 'hello linkdrop');
+    });
+
+    test('Android saved-file opening is restricted to non-exported OpenSavedFileActivity', () async {
+      final manifest =
+          await File('android/app/src/main/AndroidManifest.xml').readAsString();
+      expect(manifest, contains('android:name=".OpenSavedFileActivity"'));
+      final openBlock = RegExp(
+        r'<activity[^>]*android:name="\.OpenSavedFileActivity"[^>]*/>',
+        dotAll: true,
+      ).firstMatch(manifest);
+      expect(openBlock, isNotNull);
+      expect(openBlock!.group(0), contains('android:exported="false"'));
+
+      final mainKt = await File(
+        'android/app/src/main/kotlin/dev/linkdrop/linkdrop/MainActivity.kt',
+      ).readAsString();
+      expect(mainKt, isNot(contains('ACTION_OPEN_SAVED_FILE')));
+    });
+
+    test('CLI server does not log plaintext clipboard payloads', () async {
+      final cli = await File('bin/linkdrop_server.dart').readAsString();
+      expect(cli, isNot(contains(r'${entry.text}')));
+      expect(cli, isNot(contains('text.substring(0, 60)')));
+    });
   });
 }

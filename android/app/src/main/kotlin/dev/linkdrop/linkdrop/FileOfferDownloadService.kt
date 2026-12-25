@@ -5,25 +5,19 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
-import android.os.Environment
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
-import android.provider.DocumentsContract
-import android.provider.MediaStore
-import android.webkit.MimeTypeMap
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
 import java.net.Proxy
@@ -62,6 +56,8 @@ class FileOfferDownloadService : Service() {
         private val activeJobs = AtomicInteger(0)
         private val resultNotifCounter = AtomicInteger(2920)
         private val prefsLock = Any()
+        private val inFlightOffersLock = Any()
+        private val inFlightOfferIds = mutableSetOf<String>()
 
         fun saveOfferMetadata(
             context: Context,
@@ -256,12 +252,12 @@ class FileOfferDownloadService : Service() {
             if (downloadUrl.isBlank()) return null
             if (fileName.isBlank()) fileName = "linkdrop_${System.currentTimeMillis()}.bin"
             if (senderName.isBlank()) senderName = "对方"
-            if (mimeType.isBlank()) mimeType = guessMime(fileName)
+            if (mimeType.isBlank()) mimeType = AndroidFileStorage.guessMime(fileName)
             return DownloadTask(
                 offerId = offerId,
                 downloadUrl = downloadUrl,
                 token = token,
-                fileName = sanitizeFileName(fileName),
+                fileName = AndroidFileStorage.sanitizeFileName(fileName),
                 senderName = senderName,
                 fileSize = fileSize,
                 mimeType = mimeType,
@@ -270,30 +266,17 @@ class FileOfferDownloadService : Service() {
             )
         }
 
-        private fun sanitizeFileName(raw: String): String {
-            var base = raw.replace('\\', '/').substringAfterLast('/').trim()
-            base = base.replace(Regex("[\\x00-\\x1f<>:\"/\\\\|?*]"), "_")
-            if (base.isEmpty() || base == "." || base == "..") {
-                base = "linkdrop_${System.currentTimeMillis()}.bin"
-            }
-            return base
-        }
-
-        private fun guessMime(fileName: String): String {
-            val ext = fileName.substringAfterLast('.', "").lowercase()
-            if (ext.isNotEmpty()) {
-                val guessed = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-                if (!guessed.isNullOrBlank()) return guessed
-            }
-            return "application/octet-stream"
-        }
-
         private fun executeDownloadTask(
             context: Context,
             task: DownloadTask,
             onProgress: ((received: Long, total: Long) -> Unit)?
         ) {
-            removeSavedOffer(context, task.offerId)
+            if (task.offerId.isNotBlank()) {
+                val acquired = synchronized(inFlightOffersLock) {
+                    inFlightOfferIds.add(task.offerId)
+                }
+                if (!acquired) return
+            }
             val stagingDir = File(context.cacheDir, "native_offer_dl").apply { mkdirs() }
             val tempFile = File(
                 stagingDir,
@@ -303,12 +286,14 @@ class FileOfferDownloadService : Service() {
             var bytesReceived = 0L
             var totalBytes = task.fileSize
             var errorMsg: String? = null
+            var retryable = true
             var savedUriOrPath: String? = null
             var savedLabel = "Download/LinkDrop"
 
             try {
                 val url = URL(task.downloadUrl)
                 if (url.protocol != "http" && url.protocol != "https") {
+                    retryable = false
                     throw IllegalArgumentException("不支持的下载协议: ${url.protocol}")
                 }
                 conn = (url.openConnection(Proxy.NO_PROXY) as HttpURLConnection).apply {
@@ -322,12 +307,15 @@ class FileOfferDownloadService : Service() {
                 }
                 val code = conn.responseCode
                 if (code in 300..399) {
+                    retryable = false
                     throw IllegalStateException("已拦截未授权重定向 (HTTP $code)")
                 }
                 if (code == 404) {
+                    retryable = false
                     throw IllegalStateException("文件已过期或已被清理 (HTTP 404，请重新发送)")
                 }
                 if (code == 401 || code == 403) {
+                    retryable = false
                     throw IllegalStateException("鉴权失败 (HTTP $code)")
                 }
                 if (code !in 200..299) {
@@ -337,6 +325,7 @@ class FileOfferDownloadService : Service() {
                 val headerLen = conn.contentLengthLong
                 if (headerLen > 0L) totalBytes = headerLen
                 if (totalBytes > MAX_DOWNLOAD_BYTES) {
+                    retryable = false
                     throw IllegalStateException("文件超过接收上限")
                 }
 
@@ -350,6 +339,7 @@ class FileOfferDownloadService : Service() {
                             if (n == 0) continue
                             bytesReceived += n
                             if (bytesReceived > MAX_DOWNLOAD_BYTES) {
+                                retryable = false
                                 throw IllegalStateException("文件超过接收上限")
                             }
                             out.write(buf, 0, n)
@@ -365,7 +355,7 @@ class FileOfferDownloadService : Service() {
 
                 // Persist into Gallery (images without custom SAF) / SAF / Download/LinkDrop
                 val isImage = task.mimeType.lowercase().startsWith("image/")
-                val persisted = persistDownloadedFile(
+                val persisted = AndroidFileStorage.persistDownloadedFile(
                     context = context,
                     sourceFile = tempFile,
                     fileName = task.fileName,
@@ -383,9 +373,34 @@ class FileOfferDownloadService : Service() {
                     if (tempFile.exists()) tempFile.delete()
                 } catch (_: Exception) {
                 }
+                if (task.offerId.isNotBlank()) {
+                    synchronized(inFlightOffersLock) {
+                        inFlightOfferIds.remove(task.offerId)
+                    }
+                }
             }
 
             val ok = errorMsg == null && !savedUriOrPath.isNullOrBlank()
+            val canRetry = !ok && retryable
+            // Keep saved offer metadata on transient failures so the user can retry without
+            // asking the sender to resend; only discard once completed or permanently expired.
+            if (ok || !canRetry) {
+                removeSavedOffer(context, task.offerId)
+            } else if (task.offerId.isNotBlank()) {
+                saveOfferMetadata(
+                    context = context,
+                    offerId = task.offerId,
+                    downloadUrl = task.downloadUrl,
+                    token = task.token,
+                    fileName = task.fileName,
+                    senderName = task.senderName,
+                    fileSize = task.fileSize,
+                    mimeType = task.mimeType,
+                    clipKind = task.clipKind,
+                    safTreeUri = task.safTreeUri
+                )
+            }
+
             val payload = mutableMapOf<String, Any>(
                 "offerId" to task.offerId,
                 "fileName" to task.fileName,
@@ -395,6 +410,7 @@ class FileOfferDownloadService : Service() {
                 "bytesReceived" to bytesReceived,
                 "totalBytes" to (if (totalBytes > 0L) totalBytes else bytesReceived),
                 "ok" to ok,
+                "retryable" to canRetry,
                 "timestampMs" to System.currentTimeMillis()
             )
             if (savedUriOrPath != null) payload["savedPath"] = savedUriOrPath
@@ -406,14 +422,15 @@ class FileOfferDownloadService : Service() {
                 persistCompletedResult(context, payload)
             }
 
-            // Show clear completion or failure notification
+            // Show clear completion or failure notification (with one-tap Retry on transient failure)
             if (ok) {
                 showResultNotification(
                     context = context,
                     title = "已接收文件",
                     body = "${task.fileName} · 已保存到 $savedLabel",
                     openUriStr = savedUriOrPath,
-                    mimeType = task.mimeType
+                    mimeType = task.mimeType,
+                    retryTask = null
                 )
                 mainHandler.post {
                     Toast.makeText(context, "已保存 ${task.fileName}", Toast.LENGTH_SHORT).show()
@@ -424,7 +441,8 @@ class FileOfferDownloadService : Service() {
                     title = "接收文件失败",
                     body = "${task.fileName}：${errorMsg ?: "下载失败"}",
                     openUriStr = null,
-                    mimeType = null
+                    mimeType = null,
+                    retryTask = if (canRetry) task else null
                 )
                 mainHandler.post {
                     Toast.makeText(
@@ -436,123 +454,13 @@ class FileOfferDownloadService : Service() {
             }
         }
 
-        private fun persistDownloadedFile(
-            context: Context,
-            sourceFile: File,
-            fileName: String,
-            mimeType: String,
-            safTreeUri: String,
-            isImage: Boolean
-        ): Pair<String, String> {
-            val effectiveMime = if (mimeType.isBlank() || mimeType == "*/*") {
-                guessMime(fileName)
-            } else {
-                mimeType
-            }
-
-            // 1. Images without custom SAF directory -> Pictures/LinkDrop Gallery
-            if (isImage && safTreeUri.isBlank() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                    put(MediaStore.Images.Media.MIME_TYPE, effectiveMime)
-                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/LinkDrop")
-                    put(MediaStore.Images.Media.IS_PENDING, 1)
-                }
-                val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
-                    try {
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                            FileInputStream(sourceFile).use { input -> input.copyTo(out, 64 * 1024) }
-                            out.flush()
-                        } ?: throw IllegalStateException("openOutputStream null")
-                        values.clear()
-                        values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                        context.contentResolver.update(uri, values, null, null)
-                        return uri.toString() to "相册 Pictures/LinkDrop"
-                    } catch (_: Exception) {
-                        try {
-                            context.contentResolver.delete(uri, null, null)
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
-            }
-
-            // 2. Custom SAF directory if user selected one
-            if (safTreeUri.isNotBlank()) {
-                try {
-                    val tree = Uri.parse(safTreeUri)
-                    val docId = DocumentsContract.getTreeDocumentId(tree)
-                    val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(tree, docId)
-                    val created = DocumentsContract.createDocument(
-                        context.contentResolver,
-                        parentDocUri,
-                        effectiveMime,
-                        fileName
-                    )
-                    if (created != null) {
-                        context.contentResolver.openOutputStream(created, "w")?.use { out ->
-                            FileInputStream(sourceFile).use { input -> input.copyTo(out, 64 * 1024) }
-                            out.flush()
-                        } ?: throw IllegalStateException("SAF output stream null")
-                        return created.toString() to "自定义目录"
-                    }
-                } catch (_: Exception) {
-                    // Fall through to MediaStore Downloads if SAF permission lapsed
-                }
-            }
-
-            // 3. Public Download/LinkDrop via MediaStore.Downloads (Android 10+)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val values = ContentValues().apply {
-                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-                    put(MediaStore.Downloads.MIME_TYPE, effectiveMime)
-                    put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/LinkDrop")
-                    put(MediaStore.Downloads.IS_PENDING, 1)
-                }
-                val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                if (uri != null) {
-                    try {
-                        context.contentResolver.openOutputStream(uri)?.use { out ->
-                            FileInputStream(sourceFile).use { input -> input.copyTo(out, 64 * 1024) }
-                            out.flush()
-                        } ?: throw IllegalStateException("Downloads output stream null")
-                        values.clear()
-                        values.put(MediaStore.Downloads.IS_PENDING, 0)
-                        context.contentResolver.update(uri, values, null, null)
-                        return uri.toString() to "Download/LinkDrop"
-                    } catch (_: Exception) {
-                        try {
-                            context.contentResolver.delete(uri, null, null)
-                        } catch (_: Exception) {
-                        }
-                    }
-                }
-            }
-
-            // 4. App external Downloads fallback (Android < 10)
-            val fallbackDir = File(
-                context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: context.filesDir,
-                "LinkDrop"
-            ).apply { mkdirs() }
-            var dest = File(fallbackDir, fileName)
-            var idx = 1
-            val stem = fileName.substringBeforeLast('.', fileName)
-            val ext = if (fileName.contains('.')) ".${fileName.substringAfterLast('.')}" else ""
-            while (dest.exists() && idx < 1000) {
-                dest = File(fallbackDir, "$stem ($idx)$ext")
-                idx++
-            }
-            sourceFile.copyTo(dest, overwrite = true)
-            return dest.absolutePath to "LinkDrop"
-        }
-
         private fun showResultNotification(
             context: Context,
             title: String,
             body: String,
             openUriStr: String?,
-            mimeType: String?
+            mimeType: String?,
+            retryTask: DownloadTask? = null
         ) {
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -567,14 +475,7 @@ class FileOfferDownloadService : Service() {
                     (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
 
                 val tapIntent = if (!openUriStr.isNullOrBlank()) {
-                    Intent(context, MainActivity::class.java).apply {
-                        action = "dev.linkdrop.linkdrop.ACTION_OPEN_SAVED_FILE"
-                        putExtra("open_uri", openUriStr)
-                        putExtra("open_mime", mimeType ?: "")
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or
-                            Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                            Intent.FLAG_ACTIVITY_CLEAR_TOP
-                    }
+                    AndroidFileStorage.createOpenSavedFileIntent(context, openUriStr, mimeType)
                 } else {
                     Intent(context, MainActivity::class.java).apply {
                         flags = Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -590,14 +491,57 @@ class FileOfferDownloadService : Service() {
                     @Suppress("DEPRECATION")
                     Notification.Builder(context).setPriority(Notification.PRIORITY_HIGH)
                 }
-                val notif = builder
+                builder
                     .setContentTitle(title)
                     .setContentText(body)
+                    .setStyle(Notification.BigTextStyle().bigText(body))
                     .setSmallIcon(R.drawable.ic_stat_linkdrop)
                     .setAutoCancel(true)
                     .setContentIntent(pi)
-                    .build()
-                nm.notify(notifId, notif)
+
+                if (retryTask != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val retryIntent = Intent(context, ImageActionReceiver::class.java).apply {
+                        action = ImageActionReceiver.ACTION_ACCEPT_FILE_OFFER
+                        data = Uri.parse(
+                            "linkdrop://file-offer/retry/${Uri.encode(retryTask.offerId)}/$notifId"
+                        )
+                        putExtra(ImageActionReceiver.EXTRA_NOTIF_ID, notifId)
+                        putExtra(ImageActionReceiver.EXTRA_OFFER_ID, retryTask.offerId)
+                        putExtra(ImageActionReceiver.EXTRA_FILE_NAME, retryTask.fileName)
+                        putExtra(EXTRA_DOWNLOAD_URL, retryTask.downloadUrl)
+                        putExtra(EXTRA_TOKEN, retryTask.token)
+                        putExtra(EXTRA_SENDER_NAME, retryTask.senderName)
+                        putExtra(EXTRA_FILE_SIZE, retryTask.fileSize)
+                        putExtra(EXTRA_MIME_TYPE, retryTask.mimeType)
+                        putExtra(EXTRA_CLIP_KIND, retryTask.clipKind)
+                        putExtra(EXTRA_SAF_TREE_URI, retryTask.safTreeUri)
+                    }
+                    val retryPi = PendingIntent.getBroadcast(
+                        context,
+                        notifId + 50000,
+                        retryIntent,
+                        piFlags
+                    )
+                    val declineIntent = Intent(context, ImageActionReceiver::class.java).apply {
+                        action = ImageActionReceiver.ACTION_DECLINE_FILE_OFFER
+                        data = Uri.parse(
+                            "linkdrop://file-offer/decline/${Uri.encode(retryTask.offerId)}/$notifId"
+                        )
+                        putExtra(ImageActionReceiver.EXTRA_NOTIF_ID, notifId)
+                        putExtra(ImageActionReceiver.EXTRA_OFFER_ID, retryTask.offerId)
+                        putExtra(ImageActionReceiver.EXTRA_FILE_NAME, retryTask.fileName)
+                    }
+                    val declinePi = PendingIntent.getBroadcast(
+                        context,
+                        notifId + 60000,
+                        declineIntent,
+                        piFlags
+                    )
+                    builder
+                        .addAction(Notification.Action.Builder(null, "重试", retryPi).build())
+                        .addAction(Notification.Action.Builder(null, "忽略", declinePi).build())
+                }
+                nm.notify(notifId, builder.build())
             } catch (_: Exception) {
             }
         }

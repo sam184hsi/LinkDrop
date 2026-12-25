@@ -9,12 +9,14 @@ import '../models/clipboard_item.dart';
 class ClipboardSyncService {
   ClipboardSyncService({
     required this.onLocalClipboardChanged,
+    this.isClipboardSensitive,
     this.pollInterval = const Duration(milliseconds: 1200),
     this.maxTextLength = 256 * 1024,
   });
 
   final Future<void> Function(String text, String sha256Hex)
       onLocalClipboardChanged;
+  final Future<bool> Function()? isClipboardSensitive;
   final Duration pollInterval;
   final int maxTextLength;
 
@@ -75,6 +77,10 @@ class ClipboardSyncService {
     if (!_running || _writing) return;
     final epoch = _epoch;
     try {
+      if (isClipboardSensitive != null && await isClipboardSensitive!()) {
+        return;
+      }
+      if (!_running || _writing || epoch != _epoch) return;
       final data = await Clipboard.getData(Clipboard.kTextPlain);
       if (!_running || _writing || epoch != _epoch) return;
       final text = data?.text;

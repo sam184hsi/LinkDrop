@@ -710,6 +710,17 @@ class NativeBridge {
     }
   }
 
+  /// Returns true on Android 13+ when the current clipboard item is marked sensitive
+  /// (e.g. copied from a password manager or password field via EXTRA_IS_SENSITIVE).
+  Future<bool> isClipboardSensitive() async {
+    if (!Platform.isAndroid) return false;
+    try {
+      return await _channel.invokeMethod<bool>('isClipboardSensitive') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
   /// Returns user to the previous app (e.g., WeChat / Gallery) after Quick Share.
   Future<void> closeToPreviousApp() async {
     if (!Platform.isAndroid) return;

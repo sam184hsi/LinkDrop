@@ -161,8 +161,6 @@ abstract class _AppControllerBase extends ChangeNotifier {
       (_server?.isPeerConnectedViaWs(peerId) ?? false) ||
       (_reverseWs?.isConnected(peerId) ?? false);
 
-  String get richClipboardBackend => _richClipboard.backendName;
-
   bool _initialized = false;
   AppSettings? _settings;
   List<String> _localIps = const [];
@@ -170,6 +168,7 @@ abstract class _AppControllerBase extends ChangeNotifier {
   final List<TransferRecord> _transfers = [];
   final List<ClipboardEntry> _clipboardHistory = [];
   final List<IncomingFileOffer> _pendingFileOffers = [];
+  final Map<String, IncomingFileOffer> _inFlightNativeOffers = {};
   final Map<String, int> _offerNotifIds = {};
   final Map<String, String> _supersededOfferIds = {};
   final Map<String, TransferSpeedTracker> _transferSpeedTrackers = {};
@@ -378,6 +377,8 @@ class AppController extends _AppControllerBase
 
     _clipboardSync = ClipboardSyncService(
       onLocalClipboardChanged: _handleLocalClipboardChanged,
+      isClipboardSensitive:
+          Platform.isAndroid ? _nativeBridge.isClipboardSensitive : null,
     );
     if (settings.autoMonitorClipboard) {
       if (_useDesktopRichClipboard) {
@@ -445,7 +446,11 @@ class AppController extends _AppControllerBase
     _fileOfferDecisionSub = _nativeBridge.onFileOfferDecision.listen((ev) {
       if (ev.accepted) {
         if (ev.handledNatively) {
-          _dismissOfferLocally(ev.offerId, fileName: ev.fileName);
+          _dismissOfferLocally(
+            ev.offerId,
+            fileName: ev.fileName,
+            parkForRetry: true,
+          );
         } else {
           unawaited(acceptFileOffer(ev.offerId, fileName: ev.fileName));
         }

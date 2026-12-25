@@ -6,9 +6,8 @@ import android.app.Notification
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
-import android.content.ComponentName
-import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -23,23 +22,17 @@ import android.graphics.RectF
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.os.Parcelable
 import android.provider.DocumentsContract
-import android.provider.MediaStore
-import android.provider.OpenableColumns
 import android.widget.RemoteViews
-import androidx.core.content.FileProvider
-import android.webkit.MimeTypeMap
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.embedding.engine.FlutterEngineCache
 import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
@@ -52,9 +45,6 @@ class MainActivity : FlutterActivity() {
         private const val REQ_PICK_SAF_TREE = 4091
         private const val REQ_PICK_FILES = 4092
         private const val REQ_POST_NOTIF = 4093
-        private const val ACTION_OPEN_SAVED_FILE = "dev.linkdrop.linkdrop.ACTION_OPEN_SAVED_FILE"
-        private const val EXTRA_OPEN_URI = "open_uri"
-        private const val EXTRA_OPEN_MIME = "open_mime"
 
         @Volatile
         private var activeChannel: MethodChannel? = null
@@ -491,6 +481,25 @@ class MainActivity : FlutterActivity() {
                         result.success(false)
                     }
                 }
+                "isClipboardSensitive" -> {
+                    val sensitive = try {
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val extras = cm.primaryClipDescription?.extras
+                        if (extras != null) {
+                            val key = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                ClipDescription.EXTRA_IS_SENSITIVE
+                            } else {
+                                "android.content.extra.IS_SENSITIVE"
+                            }
+                            extras.getBoolean(key, false)
+                        } else {
+                            false
+                        }
+                    } catch (_: Exception) {
+                        false
+                    }
+                    result.success(sensitive)
+                }
                 "saveImageToGalleryAndClipboardNative" -> {
                     val sourcePath = call.argument<String>("sourcePath") ?: ""
                     val fileName = call.argument<String>("fileName") ?: "screenshot_${System.currentTimeMillis()}.png"
@@ -510,7 +519,7 @@ class MainActivity : FlutterActivity() {
                                 }
                                 return@execute
                             }
-                            val mediaUri = saveImageToMediaStore(src, fileName, mimeType)
+                            val mediaUri = AndroidFileStorage.saveImageToMediaStore(this, src, fileName, mimeType)
                             if (mediaUri != null && trackAsTemp) {
                                 TempImageManager.recordAndEnforceLimit(
                                     this,
@@ -519,7 +528,7 @@ class MainActivity : FlutterActivity() {
                                     fileName
                                 )
                             }
-                            val clipUri = mediaUri ?: stageForFileProvider(src, "clipboard_images")
+                            val clipUri = mediaUri ?: AndroidFileStorage.stageForFileProvider(this, src, "clipboard_images")
                             if (writeClipboard && clipUri != null) {
                                 mainHandler.post {
                                     val clipOk = try {
@@ -581,7 +590,7 @@ class MainActivity : FlutterActivity() {
                     ioExecutor.execute {
                         val contentUri = try {
                             val src = File(sourcePath)
-                            if (src.exists()) stageForFileProvider(src, "clipboard_images") else null
+                            if (src.exists()) AndroidFileStorage.stageForFileProvider(this, src, "clipboard_images") else null
                         } catch (_: Exception) {
                             null
                         }
@@ -628,7 +637,7 @@ class MainActivity : FlutterActivity() {
                             !existingUriStr.isNullOrEmpty() && existingUriStr.startsWith("content://") ->
                                 Uri.parse(existingUriStr)
                             !sourcePath.isNullOrEmpty() && File(sourcePath).exists() ->
-                                stageForFileProvider(File(sourcePath), "share_out")
+                                AndroidFileStorage.stageForFileProvider(this, File(sourcePath), "share_out")
                             else -> null
                         }
                         if (shareUri == null) {
@@ -687,7 +696,8 @@ class MainActivity : FlutterActivity() {
                     }
                     ioExecutor.execute {
                         try {
-                            val savedUri = writeFileToSafTree(
+                            val savedUri = AndroidFileStorage.writeFileToSafTree(
+                                this,
                                 Uri.parse(treeUriStr),
                                 fileName,
                                 mimeType,
@@ -723,7 +733,12 @@ class MainActivity : FlutterActivity() {
                         return@setMethodCallHandler
                     }
                     ioExecutor.execute {
-                        val saved = saveFileToDownloadsMediaStore(File(sourcePath), fileName, mimeType)
+                        val saved = AndroidFileStorage.saveFileToDownloadsMediaStore(
+                            this,
+                            File(sourcePath),
+                            fileName,
+                            mimeType
+                        )
                         mainHandler.post { result.success(saved?.toString()) }
                     }
                 }
@@ -797,208 +812,17 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun stageForFileProvider(src: File, subDir: String): Uri? {
-        return try {
-            val dir = File(cacheDir, subDir).apply {
-                if (!exists()) mkdirs()
-                listFiles()?.forEach { old ->
-                    if (System.currentTimeMillis() - old.lastModified() > 86400_000L) {
-                        old.delete()
-                    }
-                }
-            }
-            val safeName = src.name.replace(Regex("[/\\\\:*?\"<>|\\x00-\\x1f]"), "_")
-            val dest = File(dir, "${System.currentTimeMillis()}_$safeName")
-            src.copyTo(dest, overwrite = true)
-            FileProvider.getUriForFile(this, "$packageName.fileprovider", dest)
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private fun saveFileToDownloadsMediaStore(
-        sourceFile: File,
-        fileName: String,
-        mimeType: String
-    ): Uri? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-        val guessed = resolveMimeType(null, fileName, mimeType)
-        val effectiveMime = if (guessed.isBlank() || guessed == "*/*") {
-            "application/octet-stream"
-        } else {
-            guessed
-        }
-        val values = ContentValues().apply {
-            put(MediaStore.Downloads.DISPLAY_NAME, fileName)
-            put(MediaStore.Downloads.MIME_TYPE, effectiveMime)
-            put(MediaStore.Downloads.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/LinkDrop")
-            put(MediaStore.Downloads.IS_PENDING, 1)
-        }
-        val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-            ?: return null
-        return try {
-            contentResolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(sourceFile).use { input ->
-                    input.copyTo(out, 64 * 1024)
-                    out.flush()
-                }
-            } ?: throw IllegalStateException("openOutputStream returned null")
-            values.clear()
-            values.put(MediaStore.Downloads.IS_PENDING, 0)
-            contentResolver.update(uri, values, null, null)
-            uri
-        } catch (_: Exception) {
-            try {
-                contentResolver.delete(uri, null, null)
-            } catch (_: Exception) {
-            }
-            null
-        }
-    }
-
-    private fun resolveMimeType(uri: Uri?, pathOrName: String, hintMime: String): String {
-        val cleanHint = hintMime.trim()
-        if (cleanHint.isNotEmpty() && cleanHint != "application/octet-stream" && cleanHint != "*/*") {
-            return cleanHint
-        }
-        if (uri != null) {
-            try {
-                val crType = contentResolver.getType(uri)
-                if (!crType.isNullOrBlank() && crType != "application/octet-stream" && crType != "*/*") {
-                    return crType
-                }
-            } catch (_: Exception) {
-            }
-        }
-        val candidateName = when {
-            pathOrName.startsWith("content://") && uri != null -> queryDisplayName(uri) ?: ""
-            else -> pathOrName
-        }
-        val ext = candidateName.substringAfterLast('.', "").lowercase()
-        if (ext.isNotEmpty() && ext.length <= 8) {
-            val mapped = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-            if (!mapped.isNullOrBlank() && mapped != "application/octet-stream") {
-                return mapped
-            }
-            when (ext) {
-                "md", "yaml", "yml", "json", "toml", "log", "ini", "conf",
-                "cfg", "sh", "py", "dart", "kt", "java", "c", "cpp", "h",
-                "hpp", "js", "ts", "xml", "csv", "txt" -> return "text/plain"
-                "apk" -> return "application/vnd.android.package-archive"
-                "7z" -> return "application/x-7z-compressed"
-                "rar" -> return "application/vnd.rar"
-            }
-        }
-        return if (cleanHint.isNotEmpty()) cleanHint else "*/*"
-    }
-
     private fun openPathOrUriAsync(pathOrUri: String, mimeType: String, onDone: ((Boolean) -> Unit)? = null) {
         ioExecutor.execute {
-            val resolvedUri: Uri? = when {
-                pathOrUri.startsWith("content://") -> Uri.parse(pathOrUri)
-                File(pathOrUri).exists() -> stageForFileProvider(File(pathOrUri), "open_out")
-                else -> null
-            }
-            if (resolvedUri == null) {
+            val resolved = AndroidFileStorage.resolveSavedFileForOpen(this, pathOrUri, mimeType)
+            if (resolved == null) {
                 mainHandler.post { onDone?.invoke(false) }
                 return@execute
             }
-            val resolvedMime = resolveMimeType(resolvedUri, pathOrUri, mimeType)
             mainHandler.post {
-                val ok = launchOpenFileIntent(resolvedUri, resolvedMime)
+                val ok = AndroidFileStorage.launchOpenFileIntent(this, resolved.first, resolved.second)
                 onDone?.invoke(ok)
             }
-        }
-    }
-
-    private fun launchOpenFileIntent(uri: Uri, mimeType: String): Boolean {
-        val effectiveMime = if (mimeType.isBlank()) "*/*" else mimeType
-        val selfComponent = ComponentName(this, MainActivity::class.java)
-
-        fun buildViewIntent(type: String): Intent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(uri, type)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-
-        fun launchChooser(type: String): Boolean {
-            val target = buildViewIntent(type)
-            val chooser = Intent.createChooser(target, "选择打开方式").apply {
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                    putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, arrayOf(selfComponent))
-                }
-            }
-            return try {
-                startActivity(chooser)
-                true
-            } catch (_: Exception) {
-                false
-            }
-        }
-
-        val viewIntent = buildViewIntent(effectiveMime)
-        // If the user has an explicit external default app for a concrete MIME type,
-        // open directly; never route back into LinkDrop itself.
-        if (effectiveMime != "*/*" && effectiveMime != "application/octet-stream") {
-            val resolved = try {
-                packageManager.resolveActivity(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
-            } catch (_: Exception) {
-                null
-            }
-            val resolvedPkg = resolved?.activityInfo?.packageName
-            if (!resolvedPkg.isNullOrEmpty() &&
-                resolvedPkg != packageName &&
-                resolvedPkg != "android"
-            ) {
-                try {
-                    startActivity(viewIntent)
-                    return true
-                } catch (_: Exception) {
-                }
-            }
-            // Check whether any external app supports this concrete MIME type; if not,
-            // widen to "*/*" so the chooser still shows available file viewers.
-            val candidates = try {
-                packageManager.queryIntentActivities(viewIntent, PackageManager.MATCH_DEFAULT_ONLY)
-                    .filter { it.activityInfo?.packageName != packageName }
-            } catch (_: Exception) {
-                emptyList()
-            }
-            if (candidates.isNotEmpty() && launchChooser(effectiveMime)) {
-                return true
-            }
-        }
-        return launchChooser("*/*")
-    }
-
-    private fun saveImageToMediaStore(sourceFile: File, fileName: String, mimeType: String): Uri? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return null
-        val effectiveMime = if (mimeType.startsWith("image/")) mimeType else "image/png"
-        val values = ContentValues().apply {
-            put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-            put(MediaStore.Images.Media.MIME_TYPE, effectiveMime)
-            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/LinkDrop")
-            put(MediaStore.Images.Media.IS_PENDING, 1)
-        }
-        val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            ?: return null
-        return try {
-            contentResolver.openOutputStream(uri)?.use { out ->
-                FileInputStream(sourceFile).use { input ->
-                    input.copyTo(out, 64 * 1024)
-                    out.flush()
-                }
-            } ?: throw IllegalStateException("openOutputStream returned null")
-            values.clear()
-            values.put(MediaStore.Images.Media.IS_PENDING, 0)
-            contentResolver.update(uri, values, null, null)
-            uri
-        } catch (_: Exception) {
-            try {
-                contentResolver.delete(uri, null, null)
-            } catch (_: Exception) {
-            }
-            null
         }
     }
 
@@ -1317,12 +1141,7 @@ class MainActivity : FlutterActivity() {
             val reqCode = eventNotifCounter.incrementAndGet()
 
             val finalIntent = if (!openUriStr.isNullOrEmpty()) {
-                Intent(this, MainActivity::class.java).apply {
-                    action = ACTION_OPEN_SAVED_FILE
-                    putExtra(EXTRA_OPEN_URI, openUriStr)
-                    putExtra(EXTRA_OPEN_MIME, mimeType ?: "")
-                    flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-                }
+                AndroidFileStorage.createOpenSavedFileIntent(this, openUriStr, mimeType)
             } else {
                 Intent(this, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -1450,15 +1269,6 @@ class MainActivity : FlutterActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         if (intent == null) return
         val action = intent.action ?: return
-        if (action == ACTION_OPEN_SAVED_FILE) {
-            val openUri = intent.getStringExtra(EXTRA_OPEN_URI) ?: ""
-            val openMime = intent.getStringExtra(EXTRA_OPEN_MIME) ?: ""
-            intent.action = null
-            if (openUri.isNotEmpty()) {
-                openPathOrUriAsync(openUri, openMime)
-            }
-            return
-        }
         if (action != Intent.ACTION_SEND &&
             action != Intent.ACTION_SEND_MULTIPLE &&
             action != Intent.ACTION_VIEW
@@ -1530,7 +1340,7 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun stageSharedUri(uri: Uri, stagingDir: File, index: Int): Map<String, Any>? {
-        val originalName = queryDisplayName(uri) ?: "shared_${System.currentTimeMillis()}_$index"
+        val originalName = AndroidFileStorage.queryDisplayName(this, uri) ?: "shared_${System.currentTimeMillis()}_$index"
         val safeName = originalName.replace(Regex("[/\\\\:*?\"<>|\\x00-\\x1f]"), "_")
         val mimeType = contentResolver.getType(uri) ?: "application/octet-stream"
         val outFile = File(stagingDir, "${System.currentTimeMillis()}_${index}_$safeName")
@@ -1553,51 +1363,6 @@ class MainActivity : FlutterActivity() {
             "size" to outFile.length(),
             "mimeType" to mimeType
         )
-    }
-
-    private fun queryDisplayName(uri: Uri): String? {
-        if (uri.scheme == "file") {
-            return uri.lastPathSegment
-        }
-        return try {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                val col = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                if (col >= 0 && cursor.moveToFirst()) cursor.getString(col) else null
-            }
-        } catch (_: Exception) {
-            uri.lastPathSegment
-        }
-    }
-
-    private fun writeFileToSafTree(
-        treeUri: Uri,
-        fileName: String,
-        mimeType: String,
-        sourceFile: File
-    ): String {
-        val parentDocId = DocumentsContract.getTreeDocumentId(treeUri)
-        val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
-        val effectiveMime = if (mimeType.isBlank()) "application/octet-stream" else mimeType
-        val createdDocUri = DocumentsContract.createDocument(
-            contentResolver,
-            parentDocUri,
-            effectiveMime,
-            fileName
-        ) ?: throw IllegalStateException("Failed to create SAF document for $fileName")
-
-        contentResolver.openOutputStream(createdDocUri, "w")?.use { output ->
-            FileInputStream(sourceFile).use { input ->
-                val buffer = ByteArray(64 * 1024)
-                while (true) {
-                    val read = input.read(buffer)
-                    if (read <= 0) break
-                    output.write(buffer, 0, read)
-                }
-                output.flush()
-            }
-        } ?: throw IllegalStateException("Unable to open SAF output stream")
-
-        return createdDocUri.toString()
     }
 
     private fun <T : Parcelable> getParcelableExtraCompat(intent: Intent, key: String, clazz: Class<T>): T? {

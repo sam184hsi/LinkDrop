@@ -85,7 +85,11 @@ mixin _AppControllerTransfersMixin on _AppControllerBase {
     for (final ev in pending) {
       if (ev.accepted) {
         if (ev.handledNatively) {
-          _dismissOfferLocally(ev.offerId, fileName: ev.fileName);
+          _dismissOfferLocally(
+            ev.offerId,
+            fileName: ev.fileName,
+            parkForRetry: true,
+          );
         } else {
           unawaited(acceptFileOffer(ev.offerId, fileName: ev.fileName));
         }
@@ -99,10 +103,34 @@ mixin _AppControllerTransfersMixin on _AppControllerBase {
     }
   }
 
-  void _dismissOfferLocally(String offerId, {String? fileName}) {
+  void _restorePendingOfferForRetry(IncomingFileOffer offer) {
+    final exists = _pendingFileOffers.any((o) => o.offerId == offer.offerId);
+    if (!exists) {
+      _pendingFileOffers.insert(0, offer);
+      if (_pendingFileOffers.length > 20) {
+        _pendingFileOffers.removeRange(20, _pendingFileOffers.length);
+      }
+    }
+  }
+
+  void _dismissOfferLocally(
+    String offerId, {
+    String? fileName,
+    bool parkForRetry = false,
+  }) {
     final idx = _findPendingOfferIndex(offerId, fileName: fileName);
     if (idx < 0) return;
     final offer = _pendingFileOffers.removeAt(idx);
+    if (parkForRetry) {
+      _inFlightNativeOffers.remove(offer.offerId);
+      _inFlightNativeOffers[offer.offerId] = offer;
+      while (_inFlightNativeOffers.length > 32) {
+        _inFlightNativeOffers.remove(_inFlightNativeOffers.keys.first);
+      }
+    } else {
+      _inFlightNativeOffers.remove(offer.offerId);
+      _inFlightNativeOffers.remove(offerId);
+    }
     final notifId =
         _offerNotifIds.remove(offer.offerId) ?? _offerNotifIds.remove(offerId);
     if (notifId != null) {
@@ -116,6 +144,7 @@ mixin _AppControllerTransfersMixin on _AppControllerBase {
     final fileName = (data['fileName'] as String?)?.trim() ?? '文件';
     final senderName = (data['senderName'] as String?)?.trim() ?? '对方';
     final ok = data['ok'] == true;
+    final retryable = data['retryable'] == true;
     final savedPath = (data['savedPath'] as String?)?.trim();
     final error = (data['error'] as String?)?.trim();
     final bytesReceived = (data['bytesReceived'] as num?)?.toInt() ?? 0;
@@ -124,11 +153,22 @@ mixin _AppControllerTransfersMixin on _AppControllerBase {
         DateTime.now().millisecondsSinceEpoch;
 
     if (offerId.isNotEmpty) {
-      _dismissOfferLocally(offerId, fileName: fileName);
-      _recordBoundedSet(_handledOfferIds, offerId);
+      final resolvedId = _resolveOfferIdAlias(offerId);
+      if (!ok && retryable) {
+        final parked = _inFlightNativeOffers.remove(resolvedId) ??
+            _inFlightNativeOffers.remove(offerId);
+        if (parked != null) {
+          _restorePendingOfferForRetry(parked);
+        }
+      } else {
+        _inFlightNativeOffers.remove(resolvedId);
+        _inFlightNativeOffers.remove(offerId);
+        _dismissOfferLocally(offerId, fileName: fileName);
+        _recordBoundedSet(_handledOfferIds, offerId);
+      }
     }
     final transferId = offerId.isNotEmpty
-        ? 'rx-native-$offerId'
+        ? 'rx-native-$offerId-$timestampMs'
         : 'rx-native-$timestampMs-${fileName.hashCode.abs()}';
     _upsertTransfer(
       TransferRecord(
@@ -806,16 +846,25 @@ mixin _AppControllerTransfersMixin on _AppControllerBase {
     );
 
     if (!dl.ok) {
+      final errText = dl.error ?? '下载失败';
+      final permanentFailure = errText.startsWith('HTTP 404') ||
+          errText.startsWith('HTTP 401') ||
+          errText.startsWith('HTTP 403') ||
+          errText.contains('已拒绝非法重定向') ||
+          errText.contains('超过最大接收限制');
+      if (!permanentFailure && offer.clipKind != 'clipboard_image') {
+        _restorePendingOfferForRetry(offer);
+      }
       _updateTransfer(
         transferId,
         status: TransferStatus.failed,
-        errorMessage: dl.error ?? '下载失败',
+        errorMessage: errText,
       );
       if (Platform.isAndroid) {
         unawaited(
           _nativeBridge.notifyEvent(
             title: '接收文件失败',
-            body: '${offer.fileName}：${dl.error ?? "连接失败"}',
+            body: '${offer.fileName}：$errText',
           ),
         );
       }
@@ -906,9 +955,13 @@ mixin _AppControllerTransfersMixin on _AppControllerBase {
   }
 
   void declineFileOffer(String offerId, {String? fileName}) {
+    final resolvedId = _resolveOfferIdAlias(offerId);
+    _inFlightNativeOffers.remove(resolvedId);
+    _inFlightNativeOffers.remove(offerId);
     final idx = _findPendingOfferIndex(offerId, fileName: fileName);
     if (idx < 0) return;
     final offer = _pendingFileOffers.removeAt(idx);
+    _inFlightNativeOffers.remove(offer.offerId);
     final notifId =
         _offerNotifIds.remove(offer.offerId) ?? _offerNotifIds.remove(offerId);
     if (notifId != null) {

@@ -6,6 +6,7 @@ import '../models/clipboard_item.dart';
 import '../state/app_controller.dart';
 import 'theme/app_theme.dart';
 import 'widgets/glass_components.dart';
+import 'widgets/pending_file_offers_section.dart';
 
 class ClipboardPage extends StatefulWidget {
   const ClipboardPage({super.key, required this.controller});
@@ -168,79 +169,14 @@ class _ClipboardPageState extends State<ClipboardPage> {
             ),
             const SizedBox(height: 12),
           ],
-          if (pendingOffers.isNotEmpty) ...[
-            SectionHeading(
-              '待确认接收的文件',
-              trailing: QuietBadge(text: '${pendingOffers.length}'),
+          if (pendingOffers.isNotEmpty)
+            PendingFileOffersSection(
+              title: '待确认接收的文件',
+              offers: pendingOffers,
+              onAccept: widget.controller.acceptFileOffer,
+              onDecline: widget.controller.declineFileOffer,
+              bottomSpacing: 10,
             ),
-            ...pendingOffers.map(
-              (offer) => GlassCard(
-                radius: 18,
-                padding: const EdgeInsets.all(13),
-                margin: const EdgeInsets.only(bottom: 10),
-                child: Row(
-                  children: [
-                    Container(
-                      width: 38,
-                      height: 38,
-                      decoration: BoxDecoration(
-                        color: c.accentSoft,
-                        borderRadius: BorderRadius.circular(11),
-                      ),
-                      child: Icon(
-                        Icons.insert_drive_file_outlined,
-                        size: 20,
-                        color: c.accent,
-                      ),
-                    ),
-                    const SizedBox(width: 11),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            offer.fileName,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 13.5,
-                              fontWeight: FontWeight.w600,
-                              color: c.textPrimary,
-                            ),
-                          ),
-                          const SizedBox(height: 2),
-                          Text(
-                            '${offer.formattedSize} · 来自 ${offer.senderName}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: c.textSecondary,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    GlassButton(
-                      label: '接收',
-                      compact: true,
-                      onTap: () => widget.controller.acceptFileOffer(offer.offerId),
-                    ),
-                    const SizedBox(width: 6),
-                    GlassButton(
-                      label: '忽略',
-                      primary: false,
-                      compact: true,
-                      onTap: () =>
-                          widget.controller.declineFileOffer(offer.offerId),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(height: 10),
-          ],
           SizedBox(
             width: double.infinity,
             child: GlassButton(

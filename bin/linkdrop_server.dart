@@ -792,7 +792,7 @@ Future<void> main(List<String> args) async {
     },
     onClipboardReceived: (entry) async {
       stdout.writeln(
-        '[CLIPBOARD] from ${entry.originDeviceName}: ${entry.text}',
+        '[CLIPBOARD] from ${entry.originDeviceName} (${entry.text.length} 字符)',
       );
       recordReceivedOrigin(
         entry.sha256Hex,
@@ -1246,7 +1246,7 @@ Future<void> main(List<String> args) async {
         final res = await pushClipToPeers(entry, isAutoSync: true);
         if ((res['sent'] as int? ?? 0) > 0) {
           stdout.writeln(
-            '[CLIPBOARD -> ${res['sent']}台设备] ${text.length > 60 ? '${text.substring(0, 60)}...' : text}',
+            '[CLIPBOARD -> ${res['sent']}台设备] (${text.length} 字符)',
           );
         }
       } else if (snap.kind == RichClipboardKind.image && autoSyncImages) {
