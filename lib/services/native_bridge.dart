@@ -38,8 +38,11 @@ class NativeBridge {
       _tempImageKeptController = StreamController.broadcast();
   final StreamController<int> _imageMuteChangedController =
       StreamController<int>.broadcast();
-  final StreamController<({String offerId, bool accepted, String? fileName})>
+  final StreamController<
+      ({String offerId, bool accepted, String? fileName, bool handledNatively})>
       _fileOfferDecisionController = StreamController.broadcast();
+  final StreamController<Map<String, dynamic>> _nativeOfferCompletedController =
+      StreamController.broadcast();
 
   Stream<IncomingSharePayload> get onIncomingShare => _shareController.stream;
   Stream<({String text, String sha256, int timestampMs})>
@@ -49,8 +52,11 @@ class NativeBridge {
   Stream<({List<String> refs, String? mediaUri})> get onTempImageKept =>
       _tempImageKeptController.stream;
   Stream<int> get onImageMuteChanged => _imageMuteChangedController.stream;
-  Stream<({String offerId, bool accepted, String? fileName})>
+  Stream<
+      ({String offerId, bool accepted, String? fileName, bool handledNatively})>
       get onFileOfferDecision => _fileOfferDecisionController.stream;
+  Stream<Map<String, dynamic>> get onNativeOfferCompleted =>
+      _nativeOfferCompletedController.stream;
 
   Future<dynamic> _handleNativeCall(MethodCall call) async {
     if (call.method == 'onShareReceived') {
@@ -103,10 +109,28 @@ class NativeBridge {
         final offerId = args['offerId'] as String?;
         final accepted = args['accepted'] == true;
         final fileName = args['fileName'] as String?;
+        final handledNatively = args['handledNatively'] == true;
         if (offerId != null && offerId.isNotEmpty) {
           _fileOfferDecisionController.add(
-            (offerId: offerId, accepted: accepted, fileName: fileName),
+            (
+              offerId: offerId,
+              accepted: accepted,
+              fileName: fileName,
+              handledNatively: handledNatively,
+            ),
           );
+        }
+      }
+      return true;
+    } else if (call.method == 'onNativeOfferCompleted') {
+      final args = call.arguments;
+      if (args is Map) {
+        final normalized = <String, dynamic>{};
+        args.forEach((k, v) {
+          if (k is String) normalized[k] = v;
+        });
+        if (normalized.isNotEmpty) {
+          _nativeOfferCompletedController.add(normalized);
         }
       }
       return true;
@@ -395,11 +419,20 @@ class NativeBridge {
   }
 
   /// Displays a full-width file confirmation pill in the notification bar with Accept/Decline buttons.
+  /// Passing [downloadUrl] enables native Android background downloading directly from the
+  /// notification action even if Flutter's UI/process was killed or background-frozen.
   Future<int> notifyFileOfferEvent({
     required String offerId,
     required String title,
     required String fileName,
     required String subtitle,
+    String? downloadUrl,
+    String? token,
+    String? senderName,
+    int? fileSize,
+    String? mimeType,
+    String? clipKind,
+    String? safTreeUri,
   }) async {
     if (!Platform.isAndroid) return -1;
     try {
@@ -408,6 +441,16 @@ class NativeBridge {
             'title': title,
             'fileName': fileName,
             'subtitle': subtitle,
+            if (downloadUrl != null && downloadUrl.isNotEmpty)
+              'downloadUrl': downloadUrl,
+            if (token != null && token.isNotEmpty) 'token': token,
+            if (senderName != null && senderName.isNotEmpty)
+              'senderName': senderName,
+            if (fileSize != null && fileSize > 0) 'fileSize': fileSize,
+            if (mimeType != null && mimeType.isNotEmpty) 'mimeType': mimeType,
+            if (clipKind != null && clipKind.isNotEmpty) 'clipKind': clipKind,
+            if (safTreeUri != null && safTreeUri.isNotEmpty)
+              'safTreeUri': safTreeUri,
           }) ??
           -1;
     } catch (_) {
@@ -426,23 +469,64 @@ class NativeBridge {
 
   /// Drains any notification Accept/Decline actions queued while Flutter's
   /// MethodChannel was detached or resuming in the background.
-  Future<List<({String offerId, bool accepted, String? fileName})>>
-      consumePendingOfferDecisions() async {
+  Future<
+      List<
+          ({
+            String offerId,
+            bool accepted,
+            String? fileName,
+            bool handledNatively
+          })>> consumePendingOfferDecisions() async {
     if (!Platform.isAndroid) return const [];
     try {
       final raw = await _channel.invokeListMethod<dynamic>(
         'consumePendingOfferDecisions',
       );
       if (raw == null || raw.isEmpty) return const [];
-      final out = <({String offerId, bool accepted, String? fileName})>[];
+      final out = <({
+        String offerId,
+        bool accepted,
+        String? fileName,
+        bool handledNatively
+      })>[];
       for (final item in raw) {
         if (item is Map) {
           final offerId = item['offerId'] as String?;
           final accepted = item['accepted'] == true;
           final fileName = item['fileName'] as String?;
+          final handledNatively = item['handledNatively'] == true;
           if (offerId != null && offerId.isNotEmpty) {
-            out.add((offerId: offerId, accepted: accepted, fileName: fileName));
+            out.add((
+              offerId: offerId,
+              accepted: accepted,
+              fileName: fileName,
+              handledNatively: handledNatively,
+            ));
           }
+        }
+      }
+      return out;
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Drains native background file-offer download results persisted while Flutter UI was detached.
+  Future<List<Map<String, dynamic>>> consumeNativeOfferResults() async {
+    if (!Platform.isAndroid) return const [];
+    try {
+      final raw = await _channel.invokeListMethod<dynamic>(
+        'consumeNativeOfferResults',
+      );
+      if (raw == null || raw.isEmpty) return const [];
+      final out = <Map<String, dynamic>>[];
+      for (final item in raw) {
+        if (item is Map) {
+          final map = <String, dynamic>{};
+          item.forEach((k, v) {
+            if (k is String) map[k] = v;
+          });
+          if (map.isNotEmpty) out.add(map);
         }
       }
       return out;
@@ -668,5 +752,6 @@ class NativeBridge {
     _tempImageKeptController.close();
     _imageMuteChangedController.close();
     _fileOfferDecisionController.close();
+    _nativeOfferCompletedController.close();
   }
 }

@@ -71,10 +71,15 @@ class ReverseWsManager {
 
   void syncPeers(List<PeerDevice> peers) {
     if (_disposed) return;
-    final desired = <String, PeerDevice>{
-      for (final p in peers)
-        if (p.host.isNotEmpty) p.id: p,
-    };
+    final desired = <String, PeerDevice>{};
+    final seenEndpoints = <String>{};
+    for (final p in peers) {
+      final host = p.host.trim();
+      if (host.isEmpty) continue;
+      final endpointKey = '${host.toLowerCase()}:${p.port}';
+      if (!seenEndpoints.add(endpointKey)) continue;
+      desired[p.id] = p;
+    }
 
     // Close removed sessions.
     for (final id in _sessions.keys.toList()) {
@@ -133,6 +138,7 @@ class _PeerWsSession {
   bool _connecting = false;
   bool _disposed = false;
   bool _connected = false;
+  DateTime? _connectedAt;
   int _backoffSec = 2;
 
   bool get connected => _connected;
@@ -208,7 +214,7 @@ class _PeerWsSession {
       ws.pingInterval = const Duration(seconds: 25);
       _socket = ws;
       _connected = true;
-      _backoffSec = 2;
+      _connectedAt = DateTime.now();
       manager.onConnectionChanged?.call(peer.id, true);
 
       _pingTimer?.cancel();
@@ -286,6 +292,12 @@ class _PeerWsSession {
   }
 
   void _handleDisconnect() {
+    final connectedAt = _connectedAt;
+    _connectedAt = null;
+    if (connectedAt != null &&
+        DateTime.now().difference(connectedAt) >= const Duration(seconds: 10)) {
+      _backoffSec = 2;
+    }
     _closeSocket(notify: true);
     _scheduleReconnect();
   }

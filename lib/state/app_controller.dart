@@ -69,8 +69,10 @@ abstract class _AppControllerBase extends ChangeNotifier {
   StreamSubscription<({List<String> refs, String? mediaUri})>?
       _tempImageKeptSub;
   StreamSubscription<int>? _imageMuteSub;
-  StreamSubscription<({String offerId, bool accepted, String? fileName})>?
+  StreamSubscription<
+      ({String offerId, bool accepted, String? fileName, bool handledNatively})>?
       _fileOfferDecisionSub;
+  StreamSubscription<Map<String, dynamic>>? _nativeOfferCompletedSub;
   Timer? _probeTimer;
   Timer? _desktopClipTimer;
   Timer? _muteTickTimer;
@@ -88,6 +90,7 @@ abstract class _AppControllerBase extends ChangeNotifier {
   final Map<String, ({String id, String name})> _receivedOrigins = {};
   final Set<int> _receivedFileSizes = {};
   int _trackedTempImageCount = 0;
+  int _lastWsDisconnectRefreshMs = 0;
 
 
   void _recordBoundedSet(Set<String> set, String value, {int max = 128}) {
@@ -441,11 +444,18 @@ class AppController extends _AppControllerBase
     });
     _fileOfferDecisionSub = _nativeBridge.onFileOfferDecision.listen((ev) {
       if (ev.accepted) {
-        unawaited(acceptFileOffer(ev.offerId, fileName: ev.fileName));
+        if (ev.handledNatively) {
+          _dismissOfferLocally(ev.offerId, fileName: ev.fileName);
+        } else {
+          unawaited(acceptFileOffer(ev.offerId, fileName: ev.fileName));
+        }
       } else {
         declineFileOffer(ev.offerId, fileName: ev.fileName);
       }
     });
+    _nativeOfferCompletedSub = _nativeBridge.onNativeOfferCompleted.listen(
+      _recordNativeOfferResult,
+    );
     _muteTickTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (_settings == null || _settings!.imageMuteUntilMs <= 0) return;
       if (!_settings!.isImageReceiveMuted) {
@@ -483,6 +493,13 @@ class AppController extends _AppControllerBase
   Future<void> onAppResumed() async {
     if (!_initialized) return;
     await refreshLocalIps();
+    if (Platform.isAndroid && settings.keepAliveInBackground) {
+      unawaited(
+        _nativeBridge.startKeepAlive(
+          subtitle: '监听 $preferredLocalIp:${boundPort ?? settings.port}',
+        ),
+      );
+    }
     if (!_useDesktopRichClipboard) {
       _clipboardSync?.setBackgroundPaused(false);
     }
@@ -518,6 +535,7 @@ class AppController extends _AppControllerBase
     _tempImageKeptSub?.cancel();
     _imageMuteSub?.cancel();
     _fileOfferDecisionSub?.cancel();
+    _nativeOfferCompletedSub?.cancel();
     _reverseWs?.dispose();
     _clipboardSync?.dispose();
     unawaited(_richClipboard.dispose());

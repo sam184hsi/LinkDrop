@@ -216,17 +216,24 @@ mixin _AppControllerDevicesMixin on _AppControllerBase {
   void _syncReverseWsPeers() {
     if (_reverseWs == null || _settings == null) return;
     final targets = <PeerDevice>[];
+    final seenEndpoints = <String>{};
+    if (settings.hasHub) {
+      final hubPeer = settings.hubConfig.toHubPeer();
+      targets.add(hubPeer);
+      seenEndpoints.add('${hubPeer.host.trim().toLowerCase()}:${hubPeer.port}');
+    }
     if (_isMobilePlatform) {
       for (final d in _devices) {
-        if (d.host.isNotEmpty &&
-            !TailscaleDiscovery.isVirtualTunnelIp(d.host) &&
+        final host = d.host.trim();
+        if (host.isNotEmpty &&
+            !TailscaleDiscovery.isVirtualTunnelIp(host) &&
             (d.permissions.receiveClipboard || d.permissions.allowReceiveFiles)) {
-          targets.add(d);
+          final endpointKey = '${host.toLowerCase()}:${d.port}';
+          if (seenEndpoints.add(endpointKey)) {
+            targets.add(d);
+          }
         }
       }
-    }
-    if (settings.hasHub) {
-      targets.add(settings.hubConfig.toHubPeer());
     }
     _reverseWs!.syncPeers(targets);
   }
@@ -267,7 +274,11 @@ mixin _AppControllerDevicesMixin on _AppControllerBase {
       _devices = _sortDevices(updated);
       notifyListeners();
     } else if (nextOnline) {
-      unawaited(refreshAllDevices());
+      final nowMs = DateTime.now().millisecondsSinceEpoch;
+      if (nowMs - _lastWsDisconnectRefreshMs >= 10000) {
+        _lastWsDisconnectRefreshMs = nowMs;
+        unawaited(refreshAllDevices());
+      }
     }
   }
 

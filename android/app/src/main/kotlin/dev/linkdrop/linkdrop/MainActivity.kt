@@ -35,16 +35,20 @@ import androidx.core.content.FileProvider
 import android.webkit.MimeTypeMap
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.embedding.engine.FlutterEngineCache
+import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.lang.ref.WeakReference
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : FlutterActivity() {
     companion object {
         private const val CHANNEL_NAME = "dev.linkdrop/native"
+        private const val SINGLETON_ENGINE_ID = "linkdrop_singleton_engine"
         private const val REQ_PICK_SAF_TREE = 4091
         private const val REQ_PICK_FILES = 4092
         private const val REQ_POST_NOTIF = 4093
@@ -54,7 +58,26 @@ class MainActivity : FlutterActivity() {
 
         @Volatile
         private var activeChannel: MethodChannel? = null
+        @Volatile
+        private var activeActivityRef: WeakReference<MainActivity>? = null
+        @Volatile
+        private var pendingInitialShare: Map<String, Any?>? = null
+        @Volatile
+        private var flutterReadyForShares = false
+        private val sharedIoExecutor = Executors.newSingleThreadExecutor()
         private val staticMainHandler = Handler(Looper.getMainLooper())
+
+        @Synchronized
+        private fun getOrCreateSingletonEngine(context: Context): FlutterEngine {
+            val cache = FlutterEngineCache.getInstance()
+            cache.get(SINGLETON_ENGINE_ID)?.let { return it }
+            val engine = FlutterEngine(context.applicationContext)
+            engine.dartExecutor.executeDartEntrypoint(
+                DartExecutor.DartEntrypoint.createDefault()
+            )
+            cache.put(SINGLETON_ENGINE_ID, engine)
+            return engine
+        }
         private val eventNotifCounter = AtomicInteger(
             (((System.currentTimeMillis() / 1000L) % 20000L).toInt()) + 2000
         )
@@ -135,12 +158,14 @@ class MainActivity : FlutterActivity() {
             offerId: String,
             accepted: Boolean,
             fileName: String = "",
+            handledNatively: Boolean = false,
             onDispatched: (() -> Unit)? = null
         ) {
             val payload = mapOf<String, Any>(
                 "offerId" to offerId,
                 "accepted" to accepted,
-                "fileName" to fileName
+                "fileName" to fileName,
+                "handledNatively" to handledNatively
             )
             staticMainHandler.post {
                 val ch = activeChannel
@@ -186,18 +211,38 @@ class MainActivity : FlutterActivity() {
                 }
             }
         }
+
+        fun notifyNativeOfferCompleted(payload: Map<String, Any>): Boolean {
+            val ch = activeChannel ?: return false
+            staticMainHandler.post {
+                try {
+                    ch.invokeMethod("onNativeOfferCompleted", payload)
+                } catch (_: Exception) {
+                }
+            }
+            return true
+        }
     }
 
     private var methodChannel: MethodChannel? = null
     private var pendingSafResult: MethodChannel.Result? = null
     private var pendingPickFilesResult: MethodChannel.Result? = null
-    private var pendingInitialShare: Map<String, Any?>? = null
-    private var flutterReadyForShares = false
 
-    private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val ioExecutor get() = sharedIoExecutor
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    override fun provideFlutterEngine(context: Context): FlutterEngine {
+        return getOrCreateSingletonEngine(context)
+    }
+
+    override fun shouldDestroyEngineWithHost(): Boolean = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        val prev = activeActivityRef?.get()
+        if (prev != null && prev !== this && !prev.isFinishing) {
+            prev.finish()
+        }
+        activeActivityRef = WeakReference(this)
         super.onCreate(savedInstanceState)
         enableHighRefreshRate()
         KeepAliveService.ensureChannels(this)
@@ -360,11 +405,33 @@ class MainActivity : FlutterActivity() {
                     val title = call.argument<String>("title") ?: "电脑文件"
                     val fileName = call.argument<String>("fileName") ?: "文件"
                     val subtitle = call.argument<String>("subtitle") ?: fileName
-                    val notifId = showFileOfferNotification(offerId, title, fileName, subtitle)
+                    val downloadUrl = call.argument<String>("downloadUrl") ?: ""
+                    val token = call.argument<String>("token") ?: ""
+                    val senderName = call.argument<String>("senderName") ?: ""
+                    val fileSize = (call.argument<Number>("fileSize"))?.toLong() ?: 0L
+                    val mimeType = call.argument<String>("mimeType") ?: ""
+                    val clipKind = call.argument<String>("clipKind") ?: "file"
+                    val safTreeUri = call.argument<String>("safTreeUri") ?: ""
+                    val notifId = showFileOfferNotification(
+                        offerId = offerId,
+                        title = title,
+                        fileName = fileName,
+                        subtitle = subtitle,
+                        downloadUrl = downloadUrl,
+                        token = token,
+                        senderName = senderName,
+                        fileSize = fileSize,
+                        mimeType = mimeType,
+                        clipKind = clipKind,
+                        safTreeUri = safTreeUri
+                    )
                     result.success(notifId)
                 }
                 "consumePendingOfferDecisions" -> {
                     result.success(drainPendingOfferDecisions())
+                }
+                "consumeNativeOfferResults" -> {
+                    result.success(FileOfferDownloadService.drainCompletedResults(this))
                 }
                 "cancelNotificationNative" -> {
                     val notifId = call.argument<Int>("notifId") ?: -1
@@ -1125,9 +1192,30 @@ class MainActivity : FlutterActivity() {
         offerId: String,
         title: String,
         fileName: String,
-        subtitle: String
+        subtitle: String,
+        downloadUrl: String = "",
+        token: String = "",
+        senderName: String = "",
+        fileSize: Long = 0L,
+        mimeType: String = "",
+        clipKind: String = "file",
+        safTreeUri: String = ""
     ): Int {
         val notifId = eventNotifCounter.incrementAndGet()
+        if (offerId.isNotBlank() && downloadUrl.isNotBlank()) {
+            FileOfferDownloadService.saveOfferMetadata(
+                context = this,
+                offerId = offerId,
+                downloadUrl = downloadUrl,
+                token = token,
+                fileName = fileName,
+                senderName = senderName,
+                fileSize = fileSize,
+                mimeType = mimeType,
+                clipKind = clipKind,
+                safTreeUri = safTreeUri
+            )
+        }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
@@ -1150,6 +1238,15 @@ class MainActivity : FlutterActivity() {
                 putExtra(ImageActionReceiver.EXTRA_NOTIF_ID, notifId)
                 putExtra(ImageActionReceiver.EXTRA_OFFER_ID, offerId)
                 putExtra(ImageActionReceiver.EXTRA_FILE_NAME, fileName)
+                if (downloadUrl.isNotBlank()) {
+                    putExtra(FileOfferDownloadService.EXTRA_DOWNLOAD_URL, downloadUrl)
+                    putExtra(FileOfferDownloadService.EXTRA_TOKEN, token)
+                    putExtra(FileOfferDownloadService.EXTRA_SENDER_NAME, senderName)
+                    putExtra(FileOfferDownloadService.EXTRA_FILE_SIZE, fileSize)
+                    putExtra(FileOfferDownloadService.EXTRA_MIME_TYPE, mimeType)
+                    putExtra(FileOfferDownloadService.EXTRA_CLIP_KIND, clipKind)
+                    putExtra(FileOfferDownloadService.EXTRA_SAF_TREE_URI, safTreeUri)
+                }
             }
             val acceptPi = PendingIntent.getBroadcast(this, notifId + 30000, acceptIntent, piFlags)
 
@@ -1250,6 +1347,20 @@ class MainActivity : FlutterActivity() {
             val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             nm.notify(reqCode, notif)
         } catch (_: Exception) {
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_POST_NOTIF &&
+            grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        ) {
+            KeepAliveService.repostIfEnabled(this)
         }
     }
 
@@ -1512,10 +1623,12 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        if (activeChannel === methodChannel) {
-            activeChannel = null
+        // Keep the singleton FlutterEngine, activeChannel, and sharedIoExecutor alive
+        // so KeepAlive background WebSocket transfers/offers continue working seamlessly
+        // when the UI Activity is closed or replaced by HyperOS floating/share windows.
+        if (activeActivityRef?.get() === this) {
+            activeActivityRef = null
         }
-        ioExecutor.shutdownNow()
         super.onDestroy()
     }
 }

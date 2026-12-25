@@ -84,11 +84,66 @@ mixin _AppControllerTransfersMixin on _AppControllerBase {
     final pending = await _nativeBridge.consumePendingOfferDecisions();
     for (final ev in pending) {
       if (ev.accepted) {
-        unawaited(acceptFileOffer(ev.offerId, fileName: ev.fileName));
+        if (ev.handledNatively) {
+          _dismissOfferLocally(ev.offerId, fileName: ev.fileName);
+        } else {
+          unawaited(acceptFileOffer(ev.offerId, fileName: ev.fileName));
+        }
       } else {
         declineFileOffer(ev.offerId, fileName: ev.fileName);
       }
     }
+    final nativeDone = await _nativeBridge.consumeNativeOfferResults();
+    for (final item in nativeDone) {
+      _recordNativeOfferResult(item);
+    }
+  }
+
+  void _dismissOfferLocally(String offerId, {String? fileName}) {
+    final idx = _findPendingOfferIndex(offerId, fileName: fileName);
+    if (idx < 0) return;
+    final offer = _pendingFileOffers.removeAt(idx);
+    final notifId =
+        _offerNotifIds.remove(offer.offerId) ?? _offerNotifIds.remove(offerId);
+    if (notifId != null) {
+      unawaited(_nativeBridge.cancelNotificationNative(notifId));
+    }
+    notifyListeners();
+  }
+
+  void _recordNativeOfferResult(Map<String, dynamic> data) {
+    final offerId = (data['offerId'] as String?)?.trim() ?? '';
+    final fileName = (data['fileName'] as String?)?.trim() ?? '文件';
+    final senderName = (data['senderName'] as String?)?.trim() ?? '对方';
+    final ok = data['ok'] == true;
+    final savedPath = (data['savedPath'] as String?)?.trim();
+    final error = (data['error'] as String?)?.trim();
+    final bytesReceived = (data['bytesReceived'] as num?)?.toInt() ?? 0;
+    final totalBytes = (data['totalBytes'] as num?)?.toInt() ?? bytesReceived;
+    final timestampMs = (data['timestampMs'] as num?)?.toInt() ??
+        DateTime.now().millisecondsSinceEpoch;
+
+    if (offerId.isNotEmpty) {
+      _dismissOfferLocally(offerId, fileName: fileName);
+      _recordBoundedSet(_handledOfferIds, offerId);
+    }
+    final transferId = offerId.isNotEmpty
+        ? 'rx-native-$offerId'
+        : 'rx-native-$timestampMs-${fileName.hashCode.abs()}';
+    _upsertTransfer(
+      TransferRecord(
+        id: transferId,
+        fileName: fileName,
+        peerName: senderName,
+        direction: TransferDirection.receiving,
+        totalBytes: totalBytes > 0 ? totalBytes : bytesReceived,
+        transferredBytes: bytesReceived,
+        status: ok ? TransferStatus.completed : TransferStatus.failed,
+        savedPath: ok ? savedPath : null,
+        errorMessage: ok ? null : (error ?? '后台接收失败'),
+        createdAtMs: timestampMs,
+      ),
+    );
   }
 
   Future<FileUploadResult> sendFileToDevice({
@@ -667,11 +722,27 @@ mixin _AppControllerTransfersMixin on _AppControllerBase {
       final prefix = offer.clipKind == 'clipboard_file'
           ? '$fromLabel 复制文件'
           : '$fromLabel 发来文件';
+      String? downloadUrl;
+      if (_isAllowedOfferDownloadEndpoint(offer.senderHost, offer.senderPort)) {
+        downloadUrl = Uri(
+          scheme: 'http',
+          host: offer.senderHost.trim(),
+          port: offer.senderPort,
+          path: '/api/v1/files/offer/${Uri.encodeComponent(offer.offerId)}',
+        ).toString();
+      }
       final notifId = await _nativeBridge.notifyFileOfferEvent(
         offerId: offer.offerId,
         title: '$prefix · ${offer.formattedSize}',
         fileName: offer.fileName,
         subtitle: offer.fileName,
+        downloadUrl: downloadUrl,
+        token: offer.senderToken,
+        senderName: offer.senderName,
+        fileSize: offer.fileSize,
+        mimeType: offer.mimeType,
+        clipKind: offer.clipKind,
+        safTreeUri: _settings?.safTreeUri,
       );
       if (notifId > 0) {
         _offerNotifIds[offer.offerId] = notifId;

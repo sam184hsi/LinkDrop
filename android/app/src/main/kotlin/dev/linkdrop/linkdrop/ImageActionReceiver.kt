@@ -126,29 +126,54 @@ class ImageActionReceiver : BroadcastReceiver() {
             ACTION_ACCEPT_FILE_OFFER -> {
                 val offerId = intent.getStringExtra(EXTRA_OFFER_ID) ?: return
                 val fileName = intent.getStringExtra(EXTRA_FILE_NAME) ?: "文件"
-                val pending = goAsync()
-                MainActivity.notifyFileOfferDecision(
-                    offerId = offerId,
-                    accepted = true,
-                    fileName = fileName
-                ) {
-                    try {
-                        pending.finish()
-                    } catch (_: Exception) {
-                    }
+                val downloadUrl = intent.getStringExtra(FileOfferDownloadService.EXTRA_DOWNLOAD_URL)
+                val saved = if (downloadUrl.isNullOrBlank()) {
+                    FileOfferDownloadService.lookupSavedOffer(appCtx, offerId)
+                } else {
+                    null
                 }
-                mainHandler.post {
-                    Toast.makeText(appCtx, "正在接收 $fileName...", Toast.LENGTH_SHORT).show()
+                if (!downloadUrl.isNullOrBlank() || saved != null) {
+                    // Reliable native background download: works even if Flutter Activity/process
+                    // was killed, frozen, or rebuilt!
+                    FileOfferDownloadService.startDownload(appCtx, intent)
+                    // Notify live Flutter (if running) to clear the pending offer banner cleanly.
+                    MainActivity.notifyFileOfferDecision(
+                        offerId = offerId,
+                        accepted = true,
+                        fileName = fileName,
+                        handledNatively = true
+                    )
+                    mainHandler.post {
+                        Toast.makeText(appCtx, "正在后台接收 $fileName...", Toast.LENGTH_SHORT).show()
+                    }
+                } else {
+                    val pending = goAsync()
+                    MainActivity.notifyFileOfferDecision(
+                        offerId = offerId,
+                        accepted = true,
+                        fileName = fileName,
+                        handledNatively = false
+                    ) {
+                        try {
+                            pending.finish()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    mainHandler.post {
+                        Toast.makeText(appCtx, "正在接收 $fileName...", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
             ACTION_DECLINE_FILE_OFFER -> {
                 val offerId = intent.getStringExtra(EXTRA_OFFER_ID) ?: return
                 val fileName = intent.getStringExtra(EXTRA_FILE_NAME) ?: "文件"
+                FileOfferDownloadService.removeSavedOffer(appCtx, offerId)
                 val pending = goAsync()
                 MainActivity.notifyFileOfferDecision(
                     offerId = offerId,
                     accepted = false,
-                    fileName = fileName
+                    fileName = fileName,
+                    handledNatively = false
                 ) {
                     try {
                         pending.finish()
